@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS users (
  password_hash TEXT NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('admin','agent','prestataire')),
  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+ notify INTEGER NOT NULL DEFAULT 1 CHECK(notify IN (0,1)),
  auth_version INTEGER NOT NULL DEFAULT 1,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -40,3 +41,18 @@ CREATE TABLE IF NOT EXISTS login_limits (
  attempts INTEGER NOT NULL,
  expires_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notifications (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ report_id INTEGER REFERENCES reports(id),
+ event TEXT NOT NULL CHECK(event IN ('urgent','resolved')),
+ recipient TEXT NOT NULL,
+ subject TEXT NOT NULL,
+ body TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sent','failed')),
+ attempts INTEGER NOT NULL DEFAULT 0,
+ last_error TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ sent_at TEXT
+);
+CREATE INDEX IF NOT EXISTS notifications_pending ON notifications(status, attempts, id);
+CREATE INDEX IF NOT EXISTS notifications_report ON notifications(report_id, id);

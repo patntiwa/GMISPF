@@ -21,6 +21,17 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PHP = os.environ.get('PHP_BIN', 'php')
+
+
+def runtime_reports_exit_codes():
+    """Some PHP builds (e.g. WASM) always exit 0; skip only that assertion there."""
+    try:
+        return subprocess.run([PHP, '-r', 'exit(3);'], capture_output=True, timeout=120).returncode == 3
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+EXIT_CODES = runtime_reports_exit_codes()
 PASSWORD = secrets.token_urlsafe(25)
 checks = 0
 
@@ -67,6 +78,18 @@ class Client:
         check(before != [(c.name, c.value) for c in self.cookies], 'Session ID rotated on authentication')
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def console(env, *args):
+    """Run the CLI against the same test database and return (status, stdout)."""
+    result = subprocess.run([PHP, 'bin/console.php', *args], cwd=ROOT, env=env, capture_output=True, text=True)
+    return result.returncode, result.stdout + result.stderr
+
+
 def start_server(env):
     with socket.socket() as sock:
         sock.bind(('0.0.0.0', 0))
@@ -103,8 +126,12 @@ def stop_server(process, log):
 def run():
     with tempfile.TemporaryDirectory(prefix='test-gmispf-', dir=ROOT / 'storage') as temp:
         database = str(Path(temp) / 'test-app.sqlite')
+        smtp_port = free_port()
         env = {**os.environ, 'APP_ENV': 'test', 'APP_DEMO': '0', 'APP_HTTPS': '0',
-            'APP_DB': database, 'TEST_PASSWORD': PASSWORD}
+            'APP_DB': database, 'TEST_PASSWORD': PASSWORD,
+            # A relay that is configured but unreachable: alerts must still be queued.
+            'SMTP_HOST': '127.0.0.1', 'SMTP_PORT': str(smtp_port),
+            'SMTP_SECURE': 'none', 'SMTP_FROM': 'no-reply@gmispf.invalid', 'SMTP_TIMEOUT': '2'}
         subprocess.run([PHP, 'tests/fixture.php'], cwd=ROOT, env=env, check=True)
         process, log, base = start_server(env)
         try:
@@ -143,6 +170,9 @@ def run():
             report_id = int(urllib.parse.parse_qs(urllib.parse.urlparse(report_path).query)['id'][0])
             con = sqlite3.connect(database)
             check(con.execute('SELECT owner_id FROM reports WHERE id=?',[report_id]).fetchone()[0] == 3, 'Posted owner ignored')
+            queued = con.execute("SELECT recipient FROM notifications WHERE report_id=? AND event='urgent' ORDER BY id", [report_id]).fetchall()
+            check([r[0] for r in queued] == ['user0@example.invalid','user1@example.invalid'], 'Urgent report queues one alert per active admin and agent, not the author')
+            check(con.execute("SELECT COUNT(*) FROM notifications WHERE recipient='user2@example.invalid'").fetchone()[0] == 0, 'The author receives no alert for their own action')
             check(other.request(report_path)[0] == 404, 'Other provider cannot read guessed ID')
             check(other.request(f'/?page=edit&id={report_id}')[0] == 404, 'Other provider cannot edit guessed ID')
             for page in ['reports','export','history']:
@@ -166,7 +196,23 @@ def run():
             check('Aucune intervention trouvée' in admin.request(search)[2], 'SQL injection in search returns no extra data')
             check(provider.request('/?page=reports&status=oops')[0] == 400, 'Invalid filter rejected')
             check(provider.request('/?page=report&id[]=1')[0] == 404, 'Array ID rejected without PHP error')
-            provider.request(edit_path,{**form,'csrf':edit_token,'version':'2','title':'=SUM(1+1)'})
+            admin_edit_token = admin.token(edit_path)
+            status, _, _ = admin.request(edit_path, {**form,'csrf':admin_edit_token,'version':'2','status':'Résolue'})
+            check(status == 303, 'Admin resolves the urgent report')
+            resolved = con.execute("SELECT recipient, subject FROM notifications WHERE event='resolved' ORDER BY id").fetchall()
+            check([r[0] for r in resolved] == ['user2@example.invalid'], 'Resolution notifies the report owner')
+            check('Résolue' in resolved[0][1] and 'INT-' in resolved[0][1], 'Resolution alert carries reference and status')
+            code, output = console(env, 'notify:status')
+            check(code == 0 and '3 en attente' in output and 'SMTP configuré' in output, 'CLI reports the pending queue and the relay status')
+            code, output = console(env, 'notify:send')
+            check(code == (1 if EXIT_CODES else code) and '3 traitées, 0 envoyées, 3 en échec' in output, 'CLI delivery reports every failed attempt')
+            check(con.execute("SELECT COUNT(*) FROM notifications WHERE status='pending' AND attempts=1 AND last_error!=''").fetchone()[0] == 3, 'Every alert stays queued with an error, never lost')
+            check(con.execute('SELECT COUNT(*) FROM reports WHERE id=?', [report_id]).fetchone()[0] == 1, 'A failed e-mail never deletes the report')
+            con.execute('UPDATE notifications SET attempts = 5')
+            con.commit()
+            code, output = console(env, 'notify:send')
+            check('abandonnée' in output and code == (1 if EXIT_CODES else code), 'Cron reports abandoned messages (non-zero exit where the runtime supports it)')
+            provider.request(edit_path,{**form,'csrf':edit_token,'version':'3','title':'=SUM(1+1)'})
             status, headers, text = provider.request('/?page=export')
             rows = list(csv.reader(io.StringIO(text), delimiter=';'))
             check(status==200 and 'text/csv' in headers['Content-Type'] and rows[1][1].startswith("'="), 'CSV neutralizes formula')
@@ -174,7 +220,7 @@ def run():
             check(admin.request(report_path + '&action=archive')[0] == 200, 'GET never performs archive')
             check(con.execute('SELECT archived FROM reports WHERE id=?',[report_id]).fetchone()[0] == 0, 'GET left report intact')
             check(admin.request(report_path, {'action':'archive','csrf':admin_token,'version':'1'})[0] == 409, 'Stale archive returns 409')
-            check(admin.request(report_path, {'action':'archive','csrf':admin_token,'version':'3'})[0] == 303, 'Admin archive succeeds')
+            check(admin.request(report_path, {'action':'archive','csrf':admin_token,'version':'4'})[0] == 303, 'Admin archive succeeds')
             check('Aucune intervention trouvée' in admin.request('/?page=reports')[2], 'Archive removed from active listing')
             check(admin.request(report_path)[0] == 200, 'Archived record remains readable')
             check('Intervention archivée' in admin.request('/?page=history')[2], 'Archive remains in audit history')

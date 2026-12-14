@@ -59,6 +59,7 @@ function save_report(array $data, array $user, ?array $report, int $version): in
             if ($result->rowCount() !== 1) {
                 throw new DomainException('Cette intervention a été modifiée ou archivée. Rechargez la page avant de réessayer.');
             }
+            $event = save_report_event($report, $data);
             audit((int) $user['id'], $id, $data['status'] !== $report['status'] ? 'Statut : ' . $data['status'] : 'Intervention modifiée');
         } else {
             if (!in_array($user['role'], ['admin', 'prestataire'], true)) {
@@ -66,7 +67,12 @@ function save_report(array $data, array $user, ?array $report, int $version): in
             }
             query('INSERT INTO reports (title, location, category, part, condition, priority, status, notes, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [...$values, $user['id']]);
             $id = (int) $pdo->lastInsertId();
+            $event = $data['priority'] === 'Urgente' ? 'urgent' : '';
             audit((int) $user['id'], $id, 'Intervention créée');
+        }
+        // Same transaction: a report never exists without its queued alerts, and vice versa.
+        if ($event !== '') {
+            queue_report_notifications(['id' => $id, 'owner_id' => $report['owner_id'] ?? $user['id'], ...$data], $event, (int) $user['id']);
         }
         $pdo->commit();
         return $id;
@@ -74,6 +80,18 @@ function save_report(array $data, array $user, ?array $report, int $version): in
         $pdo->rollBack();
         throw $e;
     }
+}
+
+/** Détermine l'alerte à empiler : entrée en urgence ou résolution d'une urgence. */
+function save_report_event(array $previous, array $data): string
+{
+    if ($data['priority'] === 'Urgente' && $previous['priority'] !== 'Urgente') {
+        return 'urgent';
+    }
+    if ($previous['priority'] === 'Urgente' && $previous['status'] !== 'Résolue' && $data['status'] === 'Résolue') {
+        return 'resolved';
+    }
+    return '';
 }
 
 function archive_report(array $user, array $report, int $version): void

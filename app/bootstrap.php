@@ -28,9 +28,12 @@ set_exception_handler(static function (Throwable $error): void {
 
 function db(): PDO
 {
-    static $pdo;
-    if (!$pdo) {
-        $file = env('APP_DB', ROOT . '/storage/app.sqlite');
+    // The connection follows APP_DB: a process that switches databases (console,
+    // tests) never keeps writing to the previous file.
+    static $pdo, $opened;
+    $file = env('APP_DB', ROOT . '/storage/app.sqlite');
+    if (!$pdo || $opened !== $file) {
+        $opened = $file;
         if (!is_file($file)) {
             throw new RuntimeException('Initialize database using bin/console.php.');
         }
@@ -140,3 +143,5 @@ function audit(int $userId, ?int $reportId, string $action): void
 require __DIR__ . '/reports.php';
 require __DIR__ . '/auth.php';
 require __DIR__ . '/ui.php';
+require __DIR__ . '/notifications.php';
+require __DIR__ . '/migrations.php';

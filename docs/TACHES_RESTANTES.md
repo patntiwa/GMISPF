@@ -16,6 +16,7 @@ Pour rappel, la refonte V2 a intégralement livré :
 - **Mode Démonstration :** Environnement d'aperçu dynamique de 42 rapports fictifs en lecture seule, totalement découplé de la base de données.
 - **Outils d'exploitation :** Console d'administration CLI (`bin/console.php`), outil de migration depuis les anciens dumps MySQL (`bin/migrate_v1.php`).
 - **Suites de tests automatisés :** 69 assertions unitaires PHP, 101 assertions d'intégration HTTP (Python) et tests navigateur Playwright (responsive 390px/1440px + WCAG 2.1 AA).
+- **Notifications e-mail (V2.1, livré) :** File d'attente persistante (`notifications`), alertes aux administrateurs/agents lors d'une urgence et au prestataire lors de la résolution, dialogue SMTP natif (`STARTTLS`, `AUTH LOGIN`, vérification TLS), envoi différé par cron (`notify:send`), désinscription par compte. Voir README §8.
 - **Intégration continue :** Workflow GitHub Actions complet fourni dans `ci/ci.yml` (à copier dans `.github/workflows/` pour l'activer) : lint PHP, garde-fou d'isolation du `DocumentRoot`, tests unitaires, tests HTTP, puis tests navigateur et accessibilité, avec actions tierces épinglées par SHA.
 
 ---
@@ -25,12 +26,13 @@ Pour rappel, la refonte V2 a intégralement livré :
 Les éléments ci-dessous n'ont pas été inclus dans le périmètre de la V2.0, soit parce qu'ils nécessitent des composants d'infrastructure externes spécifiques à la BEAC (serveur SMTP, annuaire LDAP, passerelle SMS), soit parce qu'ils dépassaient le cadre de la refonte du socle fonctionnel existant.
 
 ### 2.1 Notifications Externes en Temps Réel (E-mail SMTP & SMS)
-- **État actuel :** Le système signale les urgences via l'interface (badge d'alerte rouge, pastille de notification sur la cloche en haut à droite, filtrage automatique des urgences non résolues).
-- **Ce qui n'est pas fait :** Aucun e-mail ni SMS n'est envoyé lors de la création d'une intervention urgente ou lors de sa résolution.
-- **Raison :** Aucun serveur SMTP d'entreprise ou passerelle SMS locale n'était configuré dans la V1. Intégrer un service tiers sans connaître l'infrastructure réseau de la BEAC (pare-feu bancaire, relais SMTP interne) aurait créé une dépendance non fonctionnelle.
-- **Plan pour la V2.1 :** 
-  - Ajouter un service `Mailer` asynchrone utilisant PHPMailer ou Symfony Mailer configuré via variables d'environnement (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`).
-  - Permettre l'envoi d'alertes par e-mail aux agents techniques lorsqu'une intervention est marquée « Urgente ».
+
+- **État actuel — e-mail livré en V2.1 :** chaque rapport urgent crée une alerte e-mail pour les administrateurs et agents actifs ; la résolution d'une urgence notifie son propriétaire. Les alertes sont empilées dans la table `notifications` dans la transaction du rapport, puis transmises par le cron `php bin/console.php notify:send`. Un relais injoignable ne perd aucun message (5 tentatives, puis file visible dans `notify:status`).
+- **Ce qui reste à faire :**
+  - **Rattachement au relais réel de la BEAC :** l'agent d'exploitation doit fournir les paramètres `SMTP_*` (relais interne, éventuelle authentification) et autoriser les flux sortants vers ce relais à travers le pare-feu bancaire. Tant que `SMTP_HOST` est vide, les alertes sont désactivées.
+  - **Notifications SMS :** non couvertes. Aucune passerelle SMS locale n'existe ; le canal reste à définir avec la BEAC.
+  - **Alertes immédiates :** l'envoi dépend de la fréquence du cron (5 minutes recommandées). Une notification « temps réel » nécessiterait un service de file (Redis/beanstalkd) hors périmètre actuel.
+- **Plan pour la V2.2 (optionnel) :** ajouter un canal push/navigateur ou un service de file asynchrone si le volume d'alertes devient important.
 
 ### 2.2 Téléversement Sécurisé de Pièces Jointes et Photos
 - **État actuel :** Les comptes rendus et observations sont uniquement textuels (jusqu'à 3000 caractères par rapport).
@@ -83,7 +85,7 @@ Les éléments ci-dessous n'ont pas été inclus dans le périmètre de la V2.0,
 | Fonctionnalité | Priorité | Effort Estimé | Dépendances |
 | :--- | :---: | :---: | :--- |
 | **Purge de l'historique Git des anciens secrets** | **Critique** | 1 heure | Accès administrateur GitHub du propriétaire |
-| **Alertes E-mail SMTP sur urgences** | **Haute** | 1 à 2 jours | Serveur SMTP relais BEAC |
+| **Alertes E-mail SMTP sur urgences** | ✅ **Livré (V2.1)** | — | Reste : paramètres du relais SMTP BEAC |
 | **Téléversement de photos d'interventions** | **Haute** | 3 à 4 jours | Espace disque sécurisé, extension `fileinfo` |
 | **Circuit d'approbation hiérarchique** | **Moyenne** | 2 jours | Spécification interne des rôles de validation |
 | **Authentification double facteur (2FA TOTP)** | **Moyenne** | 2 à 3 jours | Application TOTP sur smartphone des agents |
@@ -110,4 +112,5 @@ Avant d'ouvrir l'application GMISPF V2 aux utilisateurs réels de la BEAC, assur
   0 2 * * * sqlite3 /var/www/gmispf/storage/app.sqlite ".backup '/var/backups/gmispf/gmispf_\$(date +\%F).sqlite'"
   ```
 - [ ] **6. Production désactivée de la démo :** Définir `APP_ENV=production`, `APP_DEMO=0` et `APP_HTTPS=1`.
-- [ ] **7. CI obligatoire :** installer le workflow préparé (`cp ci/ci.yml .github/workflows/ci.yml`), exiger qu'il soit vert, puis activer la protection de branche sur `main` pour bloquer tout merge en cas d'échec.
+- [ ] **7. Relais SMTP :** renseigner `SMTP_*` dans l'environnement du service PHP, tester `php bin/console.php notify:status` puis `notify:send`, et planifier le cron de 5 minutes. Sans cette étape, les alertes restent désactivées.
+- [ ] **8. CI obligatoire :** installer le workflow préparé (`cp ci/ci.yml .github/workflows/ci.yml`), exiger qu'il soit vert, puis activer la protection de branche sur `main` pour bloquer tout merge en cas d'échec.

@@ -98,3 +98,19 @@ Dans l'ancienne version V1 du projet, des fichiers contenant des identifiants en
    ```bash
    sqlite3 /var/www/gmispf/storage/app.sqlite ".backup '/var/backups/gmispf_$(date +%F).sqlite'"
    ```
+
+---
+
+## 4. Notifications E-mail : Surface de Risque et Contre-mesures (V2.1)
+
+| Risque | Contre-mesure appliquée |
+| :--- | :--- |
+| **Injection d'en-têtes SMTP** (CRLF dans un titre de rapport) | Sujet et corps passent par `smtp_encode_header()` / `smtp_build_message()` ; tout `\r` ou `\n` est neutralisé et les valeurs sont bornées (200 / 20 000 caractères). |
+| **Interception du mot de passe SMTP** | `SMTP_PASS` n'est lu que depuis l'environnement (jamais dans la base, les logs ou l'interface). Le dialogue n'est authentifié (`AUTH LOGIN`) qu'après `STARTTLS`, avec vérification stricte des certificats (`verify_peer`, `verify_peer_name`, SNI). `SMTP_SECURE=none` doit être réservé à un relais interne de confiance. |
+| **Fuite d'informations via les erreurs SMTP** | Seul le code numérique de la réponse est journalisé (`Étape SMTP DATA refusée (code 552)`). Le texte du serveur, `$errstr` réseau et la trace ne sont jamais exposés ni stockés. |
+| **Déni de service par relais lent** | Le dialogue n'a lieu qu'en CLI (cron), jamais dans une requête web ; `SMTP_TIMEOUT` borne chaque phase et la file est limitée (`notify:send 50`). |
+| **Perte d'alerte** | Empilement dans la même transaction que le rapport, 5 tentatives, file inspectable (`notify:status`) ; `notify:send` sort en erreur tant que des messages abandonnés subsistent. |
+| **Diffusion excessive d'informations techniques** | Le corps de l'e-mail se limite à la référence, l'intitulé, l'emplacement, l'installation, la priorité, le statut et la pièce concernée. Aucune observation, aucun nom d'agent, aucune donnée d'authentification. |
+| **Envoi non sollicité** | Les comptes se désinscrivent par `notify = 0` (`user:create --no-notify`). Les comptes désactivés ne reçoivent rien. |
+
+En-têtes ajoutés aux messages : `Auto-Submitted: auto-generated` et un `Message-ID` unique, pour éviter les boucles de réponse automatique.

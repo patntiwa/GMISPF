@@ -47,12 +47,15 @@ GMISPF/
 │   ├── auth.php                  # Gestion des utilisateurs, rôles, sessions et rate-limiting
 │   ├── reports.php               # CRUD des interventions, validation, statistiques, audit
 │   ├── ui.php                    # Helpers de rendu (badges, icônes SVG locales, formats de dates)
+│   ├── notifications.php         # File d'attente e-mail et dialogue SMTP natif (V2.1)
+│   ├── migrations.php            # Migrations incrémentales suivies dans schema_migrations
 │   └── demo.php                  # Données fictives dynamiques pour le mode démonstration
 ├── bin/                          # Outils d'administration en ligne de commande
 │   ├── console.php               # Initialisation, création d'utilisateurs, gestion des mots de passe
 │   └── migrate_v1.php            # Script de migration depuis les dumps MySQL V1
 ├── database/
-│   └── schema.sql                # Schéma relationnel SQLite (tables, index, clés étrangères)
+│   ├── schema.sql                # Schéma relationnel SQLite (tables, index, clés étrangères)
+│   └── migrations/               # Migrations incrémentales (002 = notifications V2.1)
 ├── docs/
 │   ├── FONT-LICENSE.txt          # Licence de la police Inter
 │   ├── MIGRATION.md              # Procédure détaillée de migration depuis la V1
@@ -112,6 +115,7 @@ cp .env.example .env
 php bin/console.php init
 ```
 La base SQLite est créée dans `storage/app.sqlite` avec les permissions adaptées (`0600`).
+Sur une installation existante, appliquez le schéma incrémental avec `php bin/console.php migrate`.
 
 ### 3. Créer un compte administrateur
 ```bash
@@ -226,6 +230,12 @@ Toutes les opérations d'administration de comptes s'effectuent via l'outil en l
   ```bash
   php bin/console.php user:disable email@exemple.com
   ```
+- **Exclure un compte des alertes e-mail :** ajouter `--no-notify` à `user:create`.
+- **Appliquer les migrations de schéma :**
+  ```bash
+  php bin/console.php migrate
+  ```
+- **Traiter la file d'alertes e-mail (cron) :** voir la section 8.
 
 ### Matrice des Rôles et Permissions :
 | Action | Administrateur (`admin`) | Agent Technique (`agent`) | Prestataire (`prestataire`) |
@@ -241,7 +251,50 @@ Toutes les opérations d'administration de comptes s'effectuent via l'outil en l
 
 ---
 
-## 8. Mode Démonstration (Aperçu)
+## 8. Notifications E-mail (V2.1)
+
+Le système prévient par e-mail les personnes concernées sans jamais bloquer l'utilisateur :
+
+| Événement | Destinataires |
+| :--- | :--- |
+| Intervention créée avec la priorité **Urgente**, ou reprise en urgence | Tous les comptes `admin` et `agent` actifs |
+| Intervention **Urgente** passée au statut **Résolue** | Le prestataire propriétaire du rapport |
+
+**Principes de conception**
+- **La base est la source de vérité :** chaque alerte est empilée dans la table `notifications` *dans la même transaction* que le rapport. Un relais injoignable ne perd aucune alerte et ne fait jamais échouer l'enregistrement.
+- **Envoi différé par cron :** l'envoi n'a jamais lieu pendant une requête web (`php bin/console.php notify:send`).
+- **Sans dépendance :** dialogue SMTP natif (`EHLO`, `STARTTLS`, `AUTH LOGIN`, `MAIL/RCPT/DATA`) avec vérification stricte des certificats TLS. Aucune bibliothèque tierce.
+- **Désactivé par défaut :** sans `SMTP_HOST`, rien n'est envoyé ni empilé.
+- **Désinscription par compte :** `notify = 0` (option `--no-notify` de `user:create`) exclut un compte des alertes.
+
+**Configuration**
+```ini
+SMTP_HOST=smtp.beac.int
+SMTP_PORT=587
+SMTP_SECURE=tls        # tls (STARTTLS) | ssl (465) | none (relais interne)
+SMTP_FROM=gmispf@beac.int
+SMTP_FROM_NAME=GMISPF BEAC Bafoussam
+SMTP_USER=             # laisser vide pour un relais sans authentification
+SMTP_PASS=
+SMTP_TIMEOUT=10
+```
+
+**Exploitation**
+```bash
+php bin/console.php migrate          # applique les migrations en attente (idempotent)
+php bin/console.php notify:status    # état de la file et dernières erreurs
+php bin/console.php notify:send 25   # envoie jusqu'à 25 messages ; sortie ≠ 0 si échec
+```
+Tâche cron recommandée (toutes les 5 minutes) :
+```cron
+*/5 * * * * cd /var/www/gmispf && php bin/console.php notify:send 50 >> /var/log/gmispf-notify.log 2>&1
+```
+
+Un message est réessayé jusqu'à **5 tentatives** ; au-delà il reste `pending` et la commande `notify:send` continue de sortir en erreur tant que la file n'est pas assainie (visible dans `notify:status`), afin qu'un incident passe rarement inaperçu.
+
+---
+
+## 9. Mode Démonstration (Aperçu)
 
 L'application inclut un mode démonstration intégré (`APP_DEMO=1`) :
 - Il permet de visualiser et d'interagir avec l'interface via 42 rapports fictifs générés à la volée.
@@ -251,7 +304,7 @@ L'application inclut un mode démonstration intégré (`APP_DEMO=1`) :
 
 ---
 
-## 9. Tests et Assurance Qualité
+## 10. Tests et Assurance Qualité
 
 Le projet dispose d'une couverture de tests automatisés sans dépendance externe lourde :
 
@@ -259,13 +312,13 @@ Le projet dispose d'une couverture de tests automatisés sans dépendance extern
 ```bash
 php tests/unit.php
 ```
-*Vérifie 69 assertions : validation de formulaire, échappement HTML, règles RBAC, contrôle de concurrence 409, transactions et rollback, limitation de débit.*
+*Vérifie 110 assertions : validation de formulaire, échappement HTML, règles RBAC, contrôle de concurrence 409, transactions et rollback, limitation de débit, dialogue SMTP simulé (STARTTLS, AUTH LOGIN, dot-stuffing, erreurs assainies), file de notifications et migrations.*
 
 ### Tests d'intégration HTTP (Python)
 ```bash
 python3 tests/integration.py
 ```
-*Vérifie 101 assertions sur un serveur réel temporaire : cycle de session, protection CSRF, en-têtes HTTP de sécurité, tentative d'injection SQL/XSS stockée, neutralisation des formules CSV, cloisonnement multi-utilisateurs.*
+*Vérifie 112 assertions sur un serveur réel temporaire : cycle de session, protection CSRF, en-têtes HTTP de sécurité, tentative d'injection SQL/XSS stockée, neutralisation des formules CSV, cloisonnement multi-utilisateurs, empilement transactionnel des alertes urgentes et résolues, et comportement du cron `notify:send` face à un relais injoignable.*
 
 ### Tests navigateur & accessibilité (Playwright + Axe)
 ```bash
@@ -288,20 +341,20 @@ Une fois installé, le workflow s'exécute sur chaque `push` et chaque pull requ
 
 | Tâche | Contenu |
 | :--- | :--- |
-| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (69 assertions), tests HTTP d'intégration (101 assertions). |
+| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (110 assertions), tests HTTP d'intégration (112 assertions). |
 | **`browser-tests`** | Après succès de `test` : installation de Playwright/Chromium, démarrage du serveur de démonstration et exécution des tests navigateur, responsive et accessibilité WCAG (`tests/browser.mjs`). |
 
 Les actions tierces sont épinglées par empreinte de commit (SHA) pour prévenir toute attaque par retag.
 
 ---
 
-## 10. Avertissement de Sécurité sur l'Historique Git
+## 11. Avertissement de Sécurité sur l'Historique Git
 
 > **Important :** L'ancienne version du projet stockait des identifiants et des sauvegardes SQL en clair dans ses commits initiaux (`dfa9761a...`). Bien que ces fichiers aient été supprimés de la branche active de la V2, **tout mot de passe ou compte ayant figuré dans l'ancien historique doit être immédiatement changé et révoqué**.
 
 ---
 
-## 11. Tâches Restantes et Feuille de Route (V2.1+)
+## 12. Tâches Restantes et Feuille de Route (V2.1+)
 
 Un document d'audit dédié recense exhaustivement les tâches différées, les limites actuelles et la feuille de route :
 👉 **[Consulter le document complet : docs/TACHES_RESTANTES.md](docs/TACHES_RESTANTES.md)**
