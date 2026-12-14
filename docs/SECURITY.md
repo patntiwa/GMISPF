@@ -114,3 +114,22 @@ Dans l'ancienne version V1 du projet, des fichiers contenant des identifiants en
 | **Envoi non sollicité** | Les comptes se désinscrivent par `notify = 0` (`user:create --no-notify`). Les comptes désactivés ne reçoivent rien. |
 
 En-têtes ajoutés aux messages : `Auto-Submitted: auto-generated` et un `Message-ID` unique, pour éviter les boucles de réponse automatique.
+
+---
+
+## 5. Pièces Jointes : Surface de Risque et Contre-mesures (V2.1)
+
+| Risque | Contre-mesure appliquée |
+| :--- | :--- |
+| **Téléversement de code exécutable** (`.php`, `.phtml`, `.svg` scripté) | Liste blanche de trois types, vérifiée par `finfo` (type MIME réel) **et** par signature binaire. Une extension renommée ne suffit pas : un `<?php … ?>` présenté comme `image/png` est refusé. |
+| **Image piégée** (bombe de décompression, fichier tronqué) | `getimagesize` impose un décodage réussi et des dimensions entre 16 px et 12 000 px ; la taille est plafonnée à 5 Mo avant toute lecture. |
+| **PDF à contenu actif** | Refus de `/JavaScript`, `/JS`, `/Launch`, `/OpenAction`, `/EmbeddedFile`, `/RichMedia`. |
+| **Traversée de chemin / écrasement de fichier** | Aucun nom utilisateur n'atteint le disque : le nom stocké est `bin2hex(random_bytes(16))`. `attachment_path()` revalide le motif `^[a-f0-9]{32}\.(jpg|png|pdf)$` avant toute lecture. |
+| **Exécution par le serveur web** | Stockage dans `storage/attachments/`, hors `DocumentRoot`, permissions `0750`/`0640`. Aucune URL statique ne correspond à ce dossier. |
+| **Fuite entre prestataires** | Le téléchargement passe par `?page=attachment&id=N` : le rapport parent est rechargé, `can_view()` réappliqué, et l'absence de droit renvoie `404` (pas d'oracle d'existence). |
+| **XSS via le fichier servi** | `X-Content-Type-Options: nosniff`, `Content-Type` issu de la base, `Content-Disposition` assaini (guillemets, antislashs et caractères non ASCII remplacés), `Cache-Control: private, no-store`. |
+| **Saturation de stockage** | 5 Mo par fichier, 8 fichiers par rapport, corps de requête limité à 44 Mo, et rejet de tout fichier vide. |
+| **Suppression** | Réservée au propriétaire du rapport et à l'administrateur, journalisée dans `audit`, avec suppression atomique de la ligne puis du fichier. |
+
+**Contrôle HTTP réel :** `tests/integration.py` téléverse un PNG valide, un faux PNG contenant du PHP et un PDF à JavaScript, puis vérifie les réponses 303/422/404 par rôle (propriétaire, autre prestataire, agent, invité).
+

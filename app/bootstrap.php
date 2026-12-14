@@ -144,4 +144,5 @@ require __DIR__ . '/reports.php';
 require __DIR__ . '/auth.php';
 require __DIR__ . '/ui.php';
 require __DIR__ . '/notifications.php';
+require __DIR__ . '/attachments.php';
 require __DIR__ . '/migrations.php';

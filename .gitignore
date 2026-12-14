@@ -5,3 +5,5 @@
 /node_modules/
 *.sqlite*
 *.log
+# Uploaded attachments never belong in Git
+/storage/attachments/

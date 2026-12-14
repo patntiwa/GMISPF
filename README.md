@@ -48,6 +48,7 @@ GMISPF/
 │   ├── reports.php               # CRUD des interventions, validation, statistiques, audit
 │   ├── ui.php                    # Helpers de rendu (badges, icônes SVG locales, formats de dates)
 │   ├── notifications.php         # File d'attente e-mail et dialogue SMTP natif (V2.1)
+│   ├── attachments.php           # Validation stricte et stockage des pièces jointes (V2.1)
 │   ├── migrations.php            # Migrations incrémentales suivies dans schema_migrations
 │   └── demo.php                  # Données fictives dynamiques pour le mode démonstration
 ├── bin/                          # Outils d'administration en ligne de commande
@@ -55,7 +56,7 @@ GMISPF/
 │   └── migrate_v1.php            # Script de migration depuis les dumps MySQL V1
 ├── database/
 │   ├── schema.sql                # Schéma relationnel SQLite (tables, index, clés étrangères)
-│   └── migrations/               # Migrations incrémentales (002 = notifications V2.1)
+│   └── migrations/               # Migrations incrémentales (002 notifications, 003 pièces jointes)
 ├── docs/
 │   ├── FONT-LICENSE.txt          # Licence de la police Inter
 │   ├── MIGRATION.md              # Procédure détaillée de migration depuis la V1
@@ -68,7 +69,8 @@ GMISPF/
 │   ├── .htaccess                 # Règles de réécriture et restrictions d'accès Apache
 │   └── assets/                   # Ressources statiques (CSS, JS, police Inter WOFF2, Favicon)
 ├── storage/                      # Données persistantes locales (hors DocumentRoot, chmod 700)
-│   └── app.sqlite                # Base de données SQLite opérationnelle
+│   ├── app.sqlite                # Base de données SQLite opérationnelle
+│   └── attachments/              # Photos et PDF téléversés (noms aléatoires, jamais dans Git)
 ├── tests/                        # Suites de tests automatisés
 │   ├── unit.php                  # Tests unitaires métier, permissions et parsing PHP
 │   ├── integration.py            # Tests d'intégration HTTP (sécurité, sessions, CSRF, rôles)
@@ -294,7 +296,29 @@ Un message est réessayé jusqu'à **5 tentatives** ; au-delà il reste `pending
 
 ---
 
-## 9. Mode Démonstration (Aperçu)
+## 9. Pièces Jointes (V2.1)
+
+Chaque intervention peut porter jusqu'à **8 pièces jointes** : photos du constat (JPEG/PNG) et documents PDF (devis, bons de commande), **5 Mo maximum par fichier**.
+
+**Défenses appliquées** (détail dans `docs/SECURITY.md`)
+- **Type réel vérifié** par `finfo` + signature binaire ; l'extension et le `Content-Type` envoyés par le navigateur sont ignorés.
+- **Images** : `getimagesize` impose un fichier décodable et des dimensions entre 16 px et 12 000 px.
+- **PDF** : refus si le document contient `/JavaScript`, `/JS`, `/Launch`, `/OpenAction`, `/EmbeddedFile` ou `/RichMedia`.
+- **Nom sur disque aléatoire** (32 caractères hexadécimaux) : aucun nom fourni par l'utilisateur n'atteint le système de fichiers.
+- **Hors DocumentRoot** : `storage/attachments/<id_rapport>/`, permissions `0750`/`0640`.
+- **Jamais servis par le serveur web** : la lecture passe par `?page=attachment&id=N`, qui réapplique le cloisonnement objet (un prestataire ne voit que ses rapports) puis répond avec `nosniff`, `no-store` et `Content-Disposition` contrôlé.
+
+**Exploitation**
+```bash
+php bin/console.php migrate                    # crée la table report_attachments
+# Emplacement facultatif, hors du dépôt :
+# APP_ATTACH=/var/lib/gmispf/attachments
+```
+Sauvegarde : ajoutez `storage/attachments/` à la sauvegarde quotidienne (les noms de fichiers sont référencés dans la table `report_attachments`).
+
+---
+
+## 10. Mode Démonstration (Aperçu)
 
 L'application inclut un mode démonstration intégré (`APP_DEMO=1`) :
 - Il permet de visualiser et d'interagir avec l'interface via 42 rapports fictifs générés à la volée.
@@ -304,7 +328,7 @@ L'application inclut un mode démonstration intégré (`APP_DEMO=1`) :
 
 ---
 
-## 10. Tests et Assurance Qualité
+## 11. Tests et Assurance Qualité
 
 Le projet dispose d'une couverture de tests automatisés sans dépendance externe lourde :
 
@@ -312,13 +336,13 @@ Le projet dispose d'une couverture de tests automatisés sans dépendance extern
 ```bash
 php tests/unit.php
 ```
-*Vérifie 110 assertions : validation de formulaire, échappement HTML, règles RBAC, contrôle de concurrence 409, transactions et rollback, limitation de débit, dialogue SMTP simulé (STARTTLS, AUTH LOGIN, dot-stuffing, erreurs assainies), file de notifications et migrations.*
+*Vérifie 131 assertions : validation des pièces jointes (path traversal, faux PNG, PDF actif, taille),  validation de formulaire, échappement HTML, règles RBAC, contrôle de concurrence 409, transactions et rollback, limitation de débit, dialogue SMTP simulé (STARTTLS, AUTH LOGIN, dot-stuffing, erreurs assainies), file de notifications et migrations.*
 
 ### Tests d'intégration HTTP (Python)
 ```bash
 python3 tests/integration.py
 ```
-*Vérifie 112 assertions sur un serveur réel temporaire : cycle de session, protection CSRF, en-têtes HTTP de sécurité, tentative d'injection SQL/XSS stockée, neutralisation des formules CSV, cloisonnement multi-utilisateurs, empilement transactionnel des alertes urgentes et résolues, et comportement du cron `notify:send` face à un relais injoignable.*
+*Vérifie 135 assertions sur un serveur réel temporaire : téléversement multipart, cloisonnement des pièces jointes, refus CSRF, cycle de session, protection CSRF, en-têtes HTTP de sécurité, tentative d'injection SQL/XSS stockée, neutralisation des formules CSV, cloisonnement multi-utilisateurs, empilement transactionnel des alertes urgentes et résolues, et comportement du cron `notify:send` face à un relais injoignable.*
 
 ### Tests navigateur & accessibilité (Playwright + Axe)
 ```bash
@@ -341,20 +365,20 @@ Une fois installé, le workflow s'exécute sur chaque `push` et chaque pull requ
 
 | Tâche | Contenu |
 | :--- | :--- |
-| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (110 assertions), tests HTTP d'intégration (112 assertions). |
+| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (131 assertions), tests HTTP d'intégration (135 assertions). |
 | **`browser-tests`** | Après succès de `test` : installation de Playwright/Chromium, démarrage du serveur de démonstration et exécution des tests navigateur, responsive et accessibilité WCAG (`tests/browser.mjs`). |
 
 Les actions tierces sont épinglées par empreinte de commit (SHA) pour prévenir toute attaque par retag.
 
 ---
 
-## 11. Avertissement de Sécurité sur l'Historique Git
+## 12. Avertissement de Sécurité sur l'Historique Git
 
 > **Important :** L'ancienne version du projet stockait des identifiants et des sauvegardes SQL en clair dans ses commits initiaux (`dfa9761a...`). Bien que ces fichiers aient été supprimés de la branche active de la V2, **tout mot de passe ou compte ayant figuré dans l'ancien historique doit être immédiatement changé et révoqué**.
 
 ---
 
-## 12. Tâches Restantes et Feuille de Route (V2.1+)
+## 13. Tâches Restantes et Feuille de Route (V2.1+)
 
 Un document d'audit dédié recense exhaustivement les tâches différées, les limites actuelles et la feuille de route :
 👉 **[Consulter le document complet : docs/TACHES_RESTANTES.md](docs/TACHES_RESTANTES.md)**

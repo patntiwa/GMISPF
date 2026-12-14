@@ -16,6 +16,7 @@ Pour rappel, la refonte V2 a intégralement livré :
 - **Mode Démonstration :** Environnement d'aperçu dynamique de 42 rapports fictifs en lecture seule, totalement découplé de la base de données.
 - **Outils d'exploitation :** Console d'administration CLI (`bin/console.php`), outil de migration depuis les anciens dumps MySQL (`bin/migrate_v1.php`).
 - **Suites de tests automatisés :** 69 assertions unitaires PHP, 101 assertions d'intégration HTTP (Python) et tests navigateur Playwright (responsive 390px/1440px + WCAG 2.1 AA).
+- **Pièces jointes sécurisées (V2.1, livré) :** photos JPEG/PNG et PDF (8 par rapport, 5 Mo), validation du contenu réel, stockage hors DocumentRoot à noms aléatoires, contrôle d'accès objet au téléchargement.
 - **Notifications e-mail (V2.1, livré) :** File d'attente persistante (`notifications`), alertes aux administrateurs/agents lors d'une urgence et au prestataire lors de la résolution, dialogue SMTP natif (`STARTTLS`, `AUTH LOGIN`, vérification TLS), envoi différé par cron (`notify:send`), désinscription par compte. Voir README §8.
 - **Intégration continue :** Workflow GitHub Actions complet fourni dans `ci/ci.yml` (à copier dans `.github/workflows/` pour l'activer) : lint PHP, garde-fou d'isolation du `DocumentRoot`, tests unitaires, tests HTTP, puis tests navigateur et accessibilité, avec actions tierces épinglées par SHA.
 
@@ -35,12 +36,13 @@ Les éléments ci-dessous n'ont pas été inclus dans le périmètre de la V2.0,
 - **Plan pour la V2.2 (optionnel) :** ajouter un canal push/navigateur ou un service de file asynchrone si le volume d'alertes devient important.
 
 ### 2.2 Téléversement Sécurisé de Pièces Jointes et Photos
-- **État actuel :** Les comptes rendus et observations sont uniquement textuels (jusqu'à 3000 caractères par rapport).
-- **Ce qui n'est pas fait :** Impossibilité d'attacher des photos avant/après intervention (ex. fuite de tuyau, fissure sur cuve de forage, remplacement de vanne) ou des documents PDF (devis, bons de commande).
-- **Raison :** La gestion sécurisée de fichiers uploadés est une source majeure de vulnérabilités (téléversement de scripts malveillants `.php`, attaques par déni de service de stockage, métadonnées sensibles EXIF). Elle exige une infrastructure dédiée : validation stricte du type MIME réel via `finfo`, renommage aléatoire, stockage hors du DocumentRoot, nettoyage des métadonnées et idéalement analyse antivirale.
-- **Plan pour la V2.1 :**
-  - Créer une table `report_attachments` (`id`, `report_id`, `filename`, `file_hash`, `file_size`, `mime_type`, `created_at`).
-  - Mettre en place un script de téléchargement sécurisé passant par un contrôleur PHP avec contrôle strict des droits d'accès.
+
+- **État actuel — livré en V2.1 :** chaque intervention accepte jusqu'à 8 pièces jointes (JPEG, PNG, PDF), 5 Mo par fichier. Type réel vérifié par `finfo` + signature binaire, images décodées par `getimagesize`, PDF à contenu actif refusés, noms de fichiers aléatoires sur disque, stockage hors `DocumentRoot` (`storage/attachments`), permissions `0750`/`0640`, et lecture exclusivement via un contrôleur qui réapplique le cloisonnement objet.
+- **Ce qui reste à faire :**
+  - **Analyse antivirus :** aucune passerelle ClamAV/antivirus n'est disponible dans l'environnement actuel. Les contrôles structurels (signatures, décodage, refus du PDF actif) ne remplacent pas une analyse antivirus.
+  - **Nettoyage des métadonnées EXIF :** les coordonnées GPS des photos peuvent subsister. Un retraitement `imagick` est possible mais ré-encode les images et n'a pas été activé pour préserver la preuve technique.
+  - **Quota disque :** pas de plafond global par agence ; la surveillance de l'espace disque reste une tâche d'exploitation.
+- **Plan pour la V2.2 :** brancher une analyse antivirus asynchrone (file `notifications`-like) et un retraitement EXIF configurable.
 
 ### 2.3 Authentification Multi-Facteurs (2FA / TOTP) et Annuaire d'Entreprise (LDAP / Active Directory)
 - **État actuel :** Authentification par mot de passe fort (minimum 12 caractères, hachage bcrypt coût 12) avec protection anti-force brute.
@@ -86,7 +88,7 @@ Les éléments ci-dessous n'ont pas été inclus dans le périmètre de la V2.0,
 | :--- | :---: | :---: | :--- |
 | **Purge de l'historique Git des anciens secrets** | **Critique** | 1 heure | Accès administrateur GitHub du propriétaire |
 | **Alertes E-mail SMTP sur urgences** | ✅ **Livré (V2.1)** | — | Reste : paramètres du relais SMTP BEAC |
-| **Téléversement de photos d'interventions** | **Haute** | 3 à 4 jours | Espace disque sécurisé, extension `fileinfo` |
+| **Téléversement de photos d'interventions** | ✅ **Livré (V2.1)** | — | Reste : antivirus et purge EXIF |
 | **Circuit d'approbation hiérarchique** | **Moyenne** | 2 jours | Spécification interne des rôles de validation |
 | **Authentification double facteur (2FA TOTP)** | **Moyenne** | 2 à 3 jours | Application TOTP sur smartphone des agents |
 | **Module d'inventaire complet des pièces** | **Basse (V3)** | 1 à 2 semaines | Définition du catalogue des pièces et coûts |

@@ -55,14 +55,22 @@ class Client:
         self.cookies = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(NoRedirect, urllib.request.HTTPCookieProcessor(self.cookies))
 
-    def request(self, path='/', data=None, method=None):
-        req = urllib.request.Request(self.base + path,
-            data=urllib.parse.urlencode(data).encode() if data is not None else None, method=method)
+    def request(self, path='/', data=None, method=None, raw=None, content_type=None):
+        body = raw if raw is not None else (urllib.parse.urlencode(data).encode() if data is not None else None)
+        req = urllib.request.Request(self.base + path, data=body, method=method)
+        if content_type:
+            req.add_header('Content-Type', content_type)
         try:
             response = self.opener.open(req, timeout=15)
         except urllib.error.HTTPError as error:
             response = error
-        return response.status, response.headers, response.read().decode('utf-8-sig')
+        body = response.read()
+        try:
+            text = body.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            # Binary attachments (images) are not text: keep the raw bytes.
+            text = body
+        return response.status, response.headers, text
 
     def token(self, path='/?page=login'):
         status, _, text = self.request(path)
@@ -76,6 +84,25 @@ class Client:
             {'action': 'login', 'email': f'user{index}@example.invalid', 'password': PASSWORD, 'csrf': token})
         check(status == 303 and headers['Location'] == '/', f'Login succeeds for fixture {index}')
         check(before != [(c.name, c.value) for c in self.cookies], 'Session ID rotated on authentication')
+
+
+PNG_1PX = bytes.fromhex(
+    '89504e470d0a1a0a0000000d49484452000000200000002008060000007fa7d9'
+    '4a0000001549444154789c637cc0c0f09f818181e13f030303c301a2b9a0a3'
+    '0000000049454e44ae426082')
+
+
+def multipart(fields, files):
+    """Build a multipart/form-data body; files are (field, filename, mime, bytes)."""
+    boundary = '----gmispf' + secrets.token_hex(12)
+    parts = []
+    for name, value in fields.items():
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    for field, filename, mime, payload in files:
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                     f'Content-Type: {mime}\r\n\r\n'.encode() + payload + b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode())
+    return b''.join(parts), f'multipart/form-data; boundary={boundary}'
 
 
 def free_port():
@@ -131,7 +158,8 @@ def run():
             'APP_DB': database, 'TEST_PASSWORD': PASSWORD,
             # A relay that is configured but unreachable: alerts must still be queued.
             'SMTP_HOST': '127.0.0.1', 'SMTP_PORT': str(smtp_port),
-            'SMTP_SECURE': 'none', 'SMTP_FROM': 'no-reply@gmispf.invalid', 'SMTP_TIMEOUT': '2'}
+            'SMTP_SECURE': 'none', 'SMTP_FROM': 'no-reply@gmispf.invalid', 'SMTP_TIMEOUT': '2',
+            'APP_ATTACH': str(Path(temp) / 'attachments')}
         subprocess.run([PHP, 'tests/fixture.php'], cwd=ROOT, env=env, check=True)
         process, log, base = start_server(env)
         try:
@@ -196,6 +224,53 @@ def run():
             check('Aucune intervention trouvée' in admin.request(search)[2], 'SQL injection in search returns no extra data')
             check(provider.request('/?page=reports&status=oops')[0] == 400, 'Invalid filter rejected')
             check(provider.request('/?page=report&id[]=1')[0] == 404, 'Array ID rejected without PHP error')
+            # --- V2.1 : pièces jointes -------------------------------------------
+            attach_path = report_path
+            attach_token = provider.token(attach_path)
+            body, ctype = multipart({'action': 'attach', 'csrf': attach_token},
+                                    [('attachments[]', 'constat.png', 'image/png', PNG_1PX)])
+            status, headers, _ = provider.request(attach_path, raw=body, content_type=ctype)
+            check(status == 303, 'Provider attaches a PNG to their own report')
+            stored = con.execute('SELECT id, stored_name, mime_type, original_name, sha256 FROM report_attachments WHERE report_id=?', [report_id]).fetchall()
+            check(len(stored) == 1 and stored[0][2] == 'image/png', 'Attachment metadata is stored with the real MIME type')
+            check(re.fullmatch(r'[a-f0-9]{32}\.png', stored[0][1]) is not None, 'The on-disk name is random, never the uploaded filename')
+            check(stored[0][3] == 'constat.png' and len(stored[0][4]) == 64, 'Original label and SHA-256 are kept')
+            attachment_id = stored[0][0]
+            status, headers, payload = provider.request(f'/?page=attachment&id={attachment_id}')
+            check(status == 200 and headers['Content-Type'] == 'image/png', 'Owner downloads the attachment with its real type')
+            check(headers['X-Content-Type-Options'] == 'nosniff' and 'no-store' in headers['Cache-Control'], 'Attachment responses are hardened')
+            check(headers['Content-Disposition'].startswith('inline'), 'Images are displayed inline')
+            check(other.request(f'/?page=attachment&id={attachment_id}')[0] == 404, 'Another provider cannot read the attachment by guessed ID')
+            check(guest.request(f'/?page=attachment&id={attachment_id}')[0] == 303, 'A guest cannot read an attachment')
+            check(agent.request(f'/?page=attachment&id={attachment_id}')[0] == 200, 'An agent may consult the attachment')
+            check(provider.request('/?page=attachment&id=999999')[0] == 404, 'Unknown attachment returns 404')
+
+            body, ctype = multipart({'action': 'attach', 'csrf': attach_token},
+                                    [('attachments[]', 'shell.php', 'image/png', b'<?php system($_GET["c"]); ?>')])
+            status, _, page = provider.request(attach_path, raw=body, content_type=ctype)
+            check(status == 422 and 'Format non autorisé' in page, 'A PHP payload disguised as PNG is refused')
+            body, ctype = multipart({'action': 'attach', 'csrf': attach_token},
+                                    [('attachments[]', 'piege.pdf', 'application/pdf', b'%PDF-1.4\n/JavaScript (alert(1))\n')])
+            status, _, page = provider.request(attach_path, raw=body, content_type=ctype)
+            check(status == 422 and 'contenu actif' in page, 'A PDF with JavaScript is refused')
+            body, ctype = multipart({'action': 'attach'},
+                                    [('attachments[]', 'constat.png', 'image/png', PNG_1PX)])
+            status, _, _ = provider.request(attach_path, raw=body, content_type=ctype)
+            check(status == 403, 'Attachment upload without CSRF is refused')
+            body, ctype = multipart({'action': 'attach', 'csrf': agent.token('/?page=account')},
+                                    [('attachments[]', 'constat.png', 'image/png', PNG_1PX)])
+            check(agent.request(attach_path, raw=body, content_type=ctype)[0] == 403, 'An agent cannot attach files')
+            check(con.execute('SELECT COUNT(*) FROM report_attachments WHERE report_id=?', [report_id]).fetchone()[0] == 1, 'Refused uploads store nothing')
+            body, ctype = multipart({'action': 'detach', 'csrf': other.token('/?page=account'), 'attachment': str(attachment_id)}, [])
+            # Object-level scoping hides a report the requester does not own: 404, not 403.
+            check(other.request(attach_path, raw=body, content_type=ctype)[0] == 404, 'Another provider cannot even reach the report or its attachment')
+            body, ctype = multipart({'action': 'detach', 'csrf': attach_token, 'attachment': str(attachment_id)}, [])
+            status, _, _ = provider.request(attach_path, raw=body, content_type=ctype)
+            check(status == 303 and con.execute('SELECT COUNT(*) FROM report_attachments').fetchone()[0] == 0, 'Owner deletes the attachment')
+            leftovers = list(Path(f"{Path(temp)/'attachments'}/{report_id}").glob('*')) if Path(f"{Path(temp)/'attachments'}/{report_id}").exists() else []
+            check(leftovers == [], 'The file is removed from disk too')
+            check(provider.request(f'/?page=attachment&id={attachment_id}')[0] == 404, 'A deleted attachment is no longer served')
+
             admin_edit_token = admin.token(edit_path)
             status, _, _ = admin.request(edit_path, {**form,'csrf':admin_edit_token,'version':'2','status':'Résolue'})
             check(status == 303, 'Admin resolves the urgent report')

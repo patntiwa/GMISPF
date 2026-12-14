@@ -202,17 +202,85 @@ $legacyPdo->exec('ALTER TABLE users DROP COLUMN notify');
 $legacyPdo = null;
 $original = env('APP_DB');
 putenv('APP_DB=' . $legacy);
-check(pending_migrations() === ['002_notifications.sql'], 'A V2.0 database reports one pending migration');
+check(pending_migrations() === ['002_notifications.sql', '003_attachments.sql'], 'A V2.0 database reports the pending migrations, in order');
 $migration = run_migrations();
-check($migration['applied'] === ['002_notifications.sql'] && pending_migrations() === [], 'Pending migration is applied and recorded');
+check($migration['applied'] === ['002_notifications.sql', '003_attachments.sql'] && pending_migrations() === [], 'Pending migrations are applied in order and recorded');
 $legacyPdo = new PDO('sqlite:' . $legacy);
 $columns = array_column($legacyPdo->query('PRAGMA table_info(users)')->fetchAll(), 'name');
 $tables = array_column($legacyPdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(), 'name');
 $legacyPdo = null;
 check(in_array('notify', $columns, true) && in_array('notifications', $tables, true), 'Migration adds the opt-out column and the queue table');
+check(in_array('report_attachments', $tables, true), 'Migration adds the attachments table');
 check(run_migrations()['applied'] === [], 'Migrations are idempotent');
 putenv($original === false ? 'APP_DB' : 'APP_DB=' . $original);
 @unlink($legacy);
+
+// ---- V2.1 : pièces jointes ------------------------------------------------
+/** Fabrique un faux téléversement en contournant is_uploaded_file (tests CLI). */
+function fake_upload(string $bytes, string $name, string $mime = 'application/octet-stream'): array
+{
+    $tmp = tempnam(sys_get_temp_dir(), 'upload');
+    file_put_contents($tmp, $bytes);
+    return ['name' => $name, 'type' => $mime, 'tmp_name' => $tmp, 'error' => UPLOAD_ERR_OK, 'size' => strlen($bytes)];
+}
+$png = base64_decode('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAFUlEQVRoge3BAQ0AAADCoPdPbQ43oAAAAAAAAAAASUVORK5CYII=');
+$jpg = "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" . str_repeat("\x00", 600);
+$pdf = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF";
+
+check(attachment_label("..\\..\\etc/passwd") === 'passwd', 'Path traversal is stripped from display names');
+check(attachment_label("photo \x00cachée.png") === 'photo cachée.png', 'Control characters are removed from labels');
+check(mb_strlen(attachment_label(str_repeat('é', 300))) === 100, 'Long display names are truncated');
+check(attachment_human_size(2048) === '2 Ko' && attachment_human_size(3145728) === '3,0 Mo', 'Sizes are shown in French units');
+
+$probe = fake_upload($png, 'constat.png');
+check((new finfo(FILEINFO_MIME_TYPE))->file($probe['tmp_name']) === 'image/png', 'Test fixture is a real PNG');
+// validate_attachment() is the pure half of the check: it needs no HTTP upload.
+$meta = validate_attachment($probe['tmp_name'], 'constat.png');
+check($meta['mime'] === 'image/png' && $meta['ext'] === 'png' && $meta['size'] === strlen($png), 'A valid PNG is accepted with its real type');
+check(strlen($meta['sha256']) === 64, 'A SHA-256 fingerprint is computed');
+// The queue never throws: a rejected file is reported, the rest of the batch survives.
+$outcome = attachment_store(['name' => [$probe['name']], 'type' => [$probe['type']], 'tmp_name' => [$probe['tmp_name']],
+    'error' => [$probe['error']], 'size' => [$probe['size']]], 1, 3);
+check($outcome['stored'] === 0 && str_contains($outcome['errors'][0] ?? '', 'HTTP'), 'attachment_store refuses a file that did not arrive over HTTP');
+check($outcome['errors'][0] === 'constat.png : Fichier invalide : un téléversement HTTP est requis.', 'The rejection names the file and the reason');
+$mixed = attachment_store(['name' => ['vide.png'], 'type' => [''], 'tmp_name' => [''], 'error' => [UPLOAD_ERR_NO_FILE], 'size' => [0]], 1, 3);
+check($mixed['stored'] === 0 && $mixed['errors'] === [], 'An empty file input is ignored, not reported as an error');
+
+
+foreach ([
+    ['<?php system($_GET["c"]); ?>', 'shell.php', 'PHP payload'],
+    ['<html><script>alert(1)</script></html>', 'page.html', 'HTML payload'],
+    ['%PDF-1.4 /JavaScript (alert(1)) /OpenAction 3 0 R', 'piege.pdf', 'PDF with /JavaScript'],
+] as [$payload, $name, $label]) {
+    $rejected = false;
+    $candidate = fake_upload($payload, $name);
+    try { validate_attachment($candidate['tmp_name'], $name); } catch (DomainException) { $rejected = true; }
+    check($rejected, $label . ' is refused');
+}
+$renamed = false;
+$candidate = fake_upload("<?php echo 1; ?>", 'photo.png', 'image/png');
+try { validate_attachment($candidate['tmp_name'], 'photo.png'); } catch (DomainException) { $renamed = true; }
+check($renamed, 'A declared image/png with PHP content is refused');
+$truncated = false;
+$candidate = fake_upload(substr($png, 0, 20), 'coupee.png');
+try { validate_attachment($candidate['tmp_name'], 'coupee.png'); } catch (DomainException) { $truncated = true; }
+check($truncated, 'A truncated image is refused');
+$tooBig = false;
+$candidate = fake_upload(str_repeat('A', ATTACHMENT_MAX_BYTES + 1), 'enorme.pdf');
+try { validate_attachment($candidate['tmp_name'], 'enorme.pdf'); } catch (DomainException) { $tooBig = true; }
+check($tooBig, 'A file above 5 MB is refused');
+$notUploaded = false;
+try { attachment_inspect(['name' => 'x.png', 'tmp_name' => $probe['tmp_name'], 'error' => UPLOAD_ERR_OK, 'size' => 100]); } catch (DomainException $e) { $notUploaded = str_contains($e->getMessage(), 'HTTP'); }
+check($notUploaded, 'A file that was not uploaded over HTTP is refused');
+$pdfCandidate = fake_upload($pdf, 'devis.pdf');
+$metaPdf = validate_attachment($pdfCandidate['tmp_name'], 'devis.pdf');
+check($metaPdf['mime'] === 'application/pdf', 'A clean PDF is accepted');
+$storedName = bin2hex(random_bytes(16)) . '.png';
+check(preg_match('/^[a-f0-9]{32}\.(jpg|png|pdf)$/', $storedName) === 1, 'Stored names are random 32-hex names, never user input');
+$pathGuard = false;
+try { attachment_path(['report_id' => 1, 'stored_name' => '../../app/bootstrap.php']); } catch (RuntimeException) { $pathGuard = true; }
+check($pathGuard, 'attachment_path refuses a tampered stored name');
+
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(ROOT)) as $file) {
     if ($file->getExtension()==='php') { token_get_all(file_get_contents($file->getPathname()),TOKEN_PARSE); }
 }

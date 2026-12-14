@@ -16,7 +16,11 @@ if (!in_array($_SERVER['REQUEST_METHOD'], ['GET', 'POST'], true)) {
     header('Allow: GET, POST');
     abort_request(405, 'Méthode non autorisée.');
 }
-if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 16384) {
+// Plain forms stay tiny; only the attachment upload may carry files.
+$maxBody = (isset($_POST['action']) && $_POST['action'] === 'upload') || str_contains((string) ($_SERVER['CONTENT_TYPE'] ?? ''), 'multipart/form-data')
+    ? 44 * 1024 * 1024
+    : 16384;
+if ((int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > $maxBody) {
     abort_request(413, 'Le formulaire dépasse la taille autorisée.');
 }
 boot_session();
@@ -45,7 +49,7 @@ unset($_SESSION['flash']);
 $errors = [];
 $loginError = '';
 $report = null;
-$allowed = ['login', 'dashboard', 'reports', 'installations', 'history', 'help', 'account', 'new', 'report', 'edit', 'export'];
+$allowed = ['login', 'dashboard', 'reports', 'installations', 'history', 'help', 'account', 'new', 'report', 'edit', 'export', 'attachment'];
 if (!in_array($page, $allowed, true)) {
     abort_request(404, 'Cette page n’existe pas.');
 }
@@ -59,6 +63,40 @@ if (in_array($page, ['report', 'edit'], true)) {
         }
     }
     if (!$report || !can_view($user, $report)) { abort_request(404, 'Intervention introuvable.'); }
+}
+// --- V2.1 : pièces jointes -------------------------------------------------
+$attachments = [];
+$attachmentErrors = [];
+if (in_array($page, ['report', 'edit'], true) && $report) {
+    $attachments = $demo ? [] : attachment_list((int) $report['id']);
+}
+if ($page === 'attachment') {
+    if ($demo) {
+        abort_request(404, 'Les pièces jointes ne sont pas disponibles en démonstration.');
+    }
+    $attachmentId = filter_var(input($_GET, 'id'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $attachment = $attachmentId ? attachment_find((int) $attachmentId) : null;
+    if (!$attachment) {
+        abort_request(404, 'Pièce jointe introuvable.');
+    }
+    $ownerReport = query('SELECT * FROM reports WHERE id = ?', [(int) $attachment['report_id']])->fetch() ?: null;
+    // Same object-level rule as the report itself: a provider only sees their own files.
+    if (!$ownerReport || !can_view($user, $ownerReport)) {
+        abort_request(404, 'Pièce jointe introuvable.');
+    }
+    $path = attachment_path($attachment);
+    if (!is_file($path)) {
+        abort_request(404, 'Le fichier n’est plus disponible sur le serveur.');
+    }
+    $served = (string) $attachment['mime_type'];
+    $disposition = in_array($served, ['image/jpeg', 'image/png'], true) ? 'inline' : 'attachment';
+    header('Content-Type: ' . $served);
+    header('Content-Length: ' . (string) filesize($path));
+    header('Content-Disposition: ' . $disposition . '; filename="' . preg_replace('/[^\x20-\x7E]|["\\]/', '_', (string) $attachment['original_name']) . '"');
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: private, no-store');
+    readfile($path);
+    exit;
 }
 if ($page === 'new' && !$demo && !in_array($user['role'], ['admin', 'prestataire'], true)) {
     abort_request(403, 'Votre rôle permet uniquement la consultation.');
@@ -90,6 +128,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         setcookie(session_name(), '', ['expires' => time() - 3600, 'path' => '/', 'secure' => $cookie['secure'], 'httponly' => true, 'samesite' => 'Lax']);
         session_destroy();
         redirect('/?page=login');
+    } elseif ($page === 'report' && ($action === 'attach' || $action === 'detach')) {
+        if (!$report || !can_edit($user, $report) || $report['archived']) {
+            abort_request(403, 'Vous ne pouvez pas modifier ce rapport.');
+        }
+        if ($action === 'detach') {
+            $attachmentId = filter_var(input($_POST, 'attachment'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            $attachment = $attachmentId ? attachment_find((int) $attachmentId) : null;
+            if (!$attachment || (int) $attachment['report_id'] !== (int) $report['id']) {
+                abort_request(404, 'Pièce jointe introuvable.');
+            }
+            try { attachment_delete($user, $attachment, $report); }
+            catch (DomainException $e) { abort_request(403, $e->getMessage()); }
+            $_SESSION['flash'] = 'Pièce jointe supprimée.';
+            redirect('/?page=report&id=' . (int) $report['id']);
+        }
+        if (empty($_FILES['attachments'])) {
+            $attachmentErrors[] = 'Sélectionnez au moins un fichier.';
+            http_response_code(422);
+        } else {
+            $stored = attachment_store($_FILES['attachments'], (int) $report['id'], (int) $user['id']);
+            $attachmentErrors = $stored['errors'];
+            if ($stored['stored'] > 0) {
+                $_SESSION['flash'] = $stored['stored'] . ' pièce' . ($stored['stored'] > 1 ? 's' : '') . ' jointe' . ($stored['stored'] > 1 ? 's' : '') . ' ajoutée' . ($stored['stored'] > 1 ? 's' : '') . '.';
+                redirect('/?page=report&id=' . (int) $report['id']);
+            }
+            http_response_code(422);
+            $attachments = attachment_list((int) $report['id']);
+        }
     } elseif (in_array($page, ['new', 'edit'], true) && $action === 'save') {
         [$data, $errors] = validate_report($_POST);
         if (!$errors) {
