@@ -85,12 +85,17 @@ function redirect(string $path): never
 
 function boot_session(): void
 {
-    $secure = env('APP_ENV', 'production') === 'production' || env('APP_HTTPS') === '1';
+    $production = env('APP_ENV', 'production') === 'production';
+    $secure = $production || env('APP_HTTPS') === '1';
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
     ini_set('session.use_trans_sid', '0');
     session_name($secure ? '__Host-gmispf' : 'gmispf_dev');
-    session_set_cookie_params(['lifetime' => 0, 'path' => '/', 'secure' => $secure, 'httponly' => true, 'samesite' => 'Lax']);
+    // A sandbox preview is embedded in a cross-site frame: SameSite=Lax cookies
+    // would never be sent there, breaking every form (CSRF check fails). Outside
+    // production only, fall back to SameSite=None so the preview stays usable.
+    $sameSite = ($secure || $production) ? 'Lax' : (env('APP_PREVIEW') === '1' ? 'None' : 'Lax');
+    session_set_cookie_params(['lifetime' => 0, 'path' => '/', 'secure' => $secure, 'httponly' => true, 'samesite' => $sameSite]);
     session_start();
     if (isset($_SESSION['user_id']) && (time() - ($_SESSION['last_seen'] ?? 0) > 1800 || time() - ($_SESSION['signed_in'] ?? 0) > 28800)) {
         $_SESSION = [];

@@ -21,6 +21,8 @@ PASSWORD='Demo-BEAC-2026'
 # sign-in. The dataset below is the demonstration; authentication is real.
 export APP_ENV=test APP_HTTPS=0 APP_DEMO=0
 export APP_DEMO_HINT=1
+# Preview frames are cross-site: the session cookie must survive SameSite=None.
+export APP_PREVIEW=1
 export APP_DB="$DEMO_DIR/demo.sqlite"
 export APP_ATTACH="$DEMO_DIR/attachments"
 

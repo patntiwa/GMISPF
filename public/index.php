@@ -130,7 +130,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($user && $action === 'logout') {
         $_SESSION = [];
         $cookie = session_get_cookie_params();
-        setcookie(session_name(), '', ['expires' => time() - 3600, 'path' => '/', 'secure' => $cookie['secure'], 'httponly' => true, 'samesite' => 'Lax']);
+        setcookie(session_name(), '', ['expires' => time() - 3600, 'path' => '/', 'secure' => $cookie['secure'], 'httponly' => true, 'samesite' => $cookie['samesite'] ?? 'Lax']);
         session_destroy();
         redirect('/?page=login');
     } elseif ($page === 'report' && ($action === 'attach' || $action === 'detach')) {

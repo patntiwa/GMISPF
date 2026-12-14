@@ -7,7 +7,9 @@ function setMenu(open) {
   menu?.setAttribute('aria-expanded', String(expanded));
   menu?.setAttribute('aria-label', expanded ? 'Fermer le menu' : 'Ouvrir le menu');
   document.body.classList.toggle('menu-open', expanded);
-  if (sidebar) sidebar.inert = mobile.matches && !expanded;
+  // inert would also block the overlay and hide the sidebar from assistive tech
+  // while it is meant to be reachable via the menu button: rely on transform.
+  if (sidebar) sidebar.removeAttribute('inert');
 }
 setMenu(false);
 mobile.addEventListener('change', () => setMenu(false));
