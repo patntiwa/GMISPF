@@ -72,8 +72,16 @@ if (in_array($page, ['report', 'edit'], true)) {
 // --- V2.1 : pièces jointes -------------------------------------------------
 $attachments = [];
 $attachmentErrors = [];
+$approvalHistory = [];
+$approvalActions = [];
+$approvalValid = true;
 if (in_array($page, ['report', 'edit'], true) && $report) {
     $attachments = $demo ? [] : attachment_list((int) $report['id']);
+    if (!$demo) {
+        $approvalHistory = approval_history((int) $report['id']);
+        $approvalActions = approval_actions($user, $report);
+        $approvalValid = approval_chain_valid((int) $report['id']);
+    }
 }
 if ($page === 'attachment') {
     if ($demo) {
@@ -106,8 +114,10 @@ if ($page === 'attachment') {
 if ($page === 'new' && !$demo && !in_array($user['role'], ['admin', 'prestataire'], true)) {
     abort_request(403, 'Votre rôle permet uniquement la consultation.');
 }
-if ($page === 'edit' && !$demo && (!can_edit($user, $report) || $report['archived'])) {
-    abort_request(403, 'Vous ne pouvez pas modifier cette intervention.');
+if ($page === 'edit' && !$demo && (!can_edit($user, $report) || $report['archived'] || report_locked($report))) {
+    abort_request(403, report_locked($report) && !$report['archived']
+        ? 'Cette intervention est signée et verrouillée. Un administrateur doit la rouvrir avant toute modification.'
+        : 'Vous ne pouvez pas modifier cette intervention.');
 }
 $data = $report ?? ['title' => '', 'location' => '', 'category' => 'Sanitaire', 'part' => '', 'condition' => 'À suivre', 'priority' => 'Moyenne', 'status' => 'À traiter', 'notes' => ''];
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -133,8 +143,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         setcookie(session_name(), '', ['expires' => time() - 3600, 'path' => '/', 'secure' => $cookie['secure'], 'httponly' => true, 'samesite' => $cookie['samesite'] ?? 'Lax']);
         session_destroy();
         redirect('/?page=login');
+    } elseif ($page === 'report' && in_array($action, ['submit', 'verify', 'approve', 'reject', 'reopen'], true)) {
+        if (!$report) { abort_request(404, 'Intervention introuvable.'); }
+        $version = (int) input($_POST, 'version', '0');
+        try {
+            if ($action === 'submit') {
+                approval_submit($user, $report, $version);
+                $_SESSION['flash'] = 'Intervention soumise pour validation.';
+            } else {
+                approval_decide($user, $report, $action, input($_POST, 'note'), $version);
+                $_SESSION['flash'] = match ($action) {
+                    'verify' => 'Vérification enregistrée. La demande passe à la validation.',
+                    'approve' => 'Intervention validée et signée.',
+                    'reject' => 'Intervention rejetée. Son auteur peut la corriger puis la re-soumettre.',
+                    'reopen' => 'Signature révoquée. L’intervention est rouverte et doit être re-soumise.',
+                };
+            }
+            redirect('/?page=report&id=' . (int) $report['id']);
+        } catch (DomainException $e) {
+            http_response_code($e->getMessage() === 'Accès refusé.' ? 403 : 409);
+            $errors['global'] = $e->getMessage();
+            $report = query('SELECT r.*, u.name AS owner_name FROM reports r JOIN users u ON u.id=r.owner_id WHERE r.id=?', [(int) $report['id']])->fetch() ?: $report;
+            $approvalHistory = approval_history((int) $report['id']);
+            $approvalActions = approval_actions($user, $report);
+        }
     } elseif ($page === 'report' && ($action === 'attach' || $action === 'detach')) {
-        if (!$report || !can_edit($user, $report) || $report['archived']) {
+        if (!$report || !can_edit($user, $report) || $report['archived'] || report_locked($report)) {
             abort_request(403, 'Vous ne pouvez pas modifier ce rapport.');
         }
         if ($action === 'detach') {
@@ -177,6 +211,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     } elseif ($page === 'report' && $action === 'archive') {
         if ($user['role'] !== 'admin') { abort_request(403, 'Archivage réservé à l’administrateur.'); }
+        if ($report && report_locked($report)) {
+            abort_request(409, 'Cette intervention est signée et verrouillée. Rouvrez-la avant de l’archiver.');
+        }
         try { archive_report($user, $report, (int) input($_POST, 'version', '0')); }
         catch (DomainException $e) { abort_request(409, $e->getMessage()); }
         $_SESSION['flash'] = 'Intervention archivée. Elle reste accessible depuis l’historique.';

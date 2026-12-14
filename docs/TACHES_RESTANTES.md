@@ -1,4 +1,4 @@
-# Document de Suivi : Tâches Non Réalisées, Périmètre Différé et Feuille de Route (V2.1+)
+# Document de Suivi : Tâches Non Réalisées, Périmètre Différé et Feuille de Route (V2.2+)
 
 **Projet : GMISPF (Gestion de la Maintenance des Installations Sanitaires, Plomberie et Forage — BEAC Bafoussam)**
 
@@ -15,7 +15,8 @@ Pour rappel, la refonte V2 a intégralement livré :
 - **Expérience utilisateur (UX/UI) :** Tableau de bord réactif (desktop et mobile 390px-1440px+), graphiques synthétiques natifs, recherche avec raccourci `/`, filtres dynamiques, conformité **WCAG 2.1 AA** (0 violation Axe Core).
 - **Mode Démonstration :** Environnement d'aperçu dynamique de 42 rapports fictifs en lecture seule, totalement découplé de la base de données.
 - **Outils d'exploitation :** Console d'administration CLI (`bin/console.php`), outil de migration depuis les anciens dumps MySQL (`bin/migrate_v1.php`).
-- **Suites de tests automatisés :** 69 assertions unitaires PHP, 101 assertions d'intégration HTTP (Python) et tests navigateur Playwright (responsive 390px/1440px + WCAG 2.1 AA).
+- **Suites de tests automatisés :** 177 assertions unitaires PHP, 186 assertions d'intégration HTTP (Python) et tests navigateur Playwright (responsive 390px/1440px + WCAG 2.1 AA).
+- **Circuit d'approbation hiérarchique et signature électronique (V2.2, livré) :** cycle Soumise → Vérifiée par un agent technique → Validée et signée par un administrateur, rejet ou réouverture motivés, signature HMAC-SHA256 par décision (`APP_SIGNING_KEY` ou `storage/signing.key`), détection d'altération, verrouillage en écriture des interventions signées, invalidation automatique sur modification, concurrence optimiste obligatoire. Voir README §10.
 - **Pièces jointes sécurisées (V2.1, livré) :** photos JPEG/PNG et PDF (8 par rapport, 5 Mo), validation du contenu réel, stockage hors DocumentRoot à noms aléatoires, contrôle d'accès objet au téléchargement.
 - **Notifications e-mail (V2.1, livré) :** File d'attente persistante (`notifications`), alertes aux administrateurs/agents lors d'une urgence et au prestataire lors de la résolution, dialogue SMTP natif (`STARTTLS`, `AUTH LOGIN`, vérification TLS), envoi différé par cron (`notify:send`), désinscription par compte. Voir README §8.
 - **Intégration continue :** Workflow GitHub Actions complet fourni dans `ci/ci.yml` (à copier dans `.github/workflows/` pour l'activer) : lint PHP, garde-fou d'isolation du `DocumentRoot`, tests unitaires, tests HTTP, puis tests navigateur et accessibilité, avec actions tierces épinglées par SHA.
@@ -61,10 +62,8 @@ Les éléments ci-dessous n'ont pas été inclus dans le périmètre de la V2.0,
   - Décrémentation automatique du stock lors de la clôture d'une intervention.
 
 ### 2.5 Workflow d'Approbation Hiérarchique et Signature Électronique
-- **État actuel :** Un prestataire crée ou modifie son rapport. Un administrateur peut archiver le rapport une fois terminé.
-- **Ce qui n'est pas fait :** Pas de circuit formel de validation en plusieurs étapes (ex. Statut « Soumis par prestataire » -> « Vérifié par Agent technique » -> « Validé et signé par Chef de service BEAC »).
-- **Plan pour la V2.2 :**
-  - Ajouter un cycle de validation formalisé avec horodatage cryptographique et émargement numérique.
+- **État actuel — livré en V2.2 :** circuit formel soumission (prestataire propriétaire ou administrateur) → vérification technique (agent) → validation et signature (administrateur), rejet ou réouverture motivés, signature HMAC-SHA256 par décision, détection d'altération, verrouillage après signature et invalidation sur modification. Voir README §10 et `docs/SECURITY.md` §6.
+- **Ce qui reste possible en V3 :** horodatage qualifié externe (TSA RFC 3161) et signature de personne morale nécessitant une infrastructure de confiance externe (clé gérée en HSM ou certificat d'entreprise). Le socle actuel fournit déjà l'intégrité (HMAC) mais pas la non-répudiation juridique.
 
 ### 2.6 Support de Base de Données Multi-Serveurs (MySQL 8 / PostgreSQL)
 - **État actuel :** Base de données SQLite locale avec mode WAL (`storage/app.sqlite`), idéale pour un serveur unique dédié.
@@ -89,7 +88,7 @@ Les éléments ci-dessous n'ont pas été inclus dans le périmètre de la V2.0,
 | **Purge de l'historique Git des anciens secrets** | **Critique** | 1 heure | Accès administrateur GitHub du propriétaire |
 | **Alertes E-mail SMTP sur urgences** | ✅ **Livré (V2.1)** | — | Reste : paramètres du relais SMTP BEAC |
 | **Téléversement de photos d'interventions** | ✅ **Livré (V2.1)** | — | Reste : antivirus et purge EXIF |
-| **Circuit d'approbation hiérarchique** | **Moyenne** | 2 jours | Spécification interne des rôles de validation |
+| **Circuit d'approbation hiérarchique** | ✅ **Livré (V2.2)** | — | Reste (V3) : horodatage qualifié externe (TSA) / HSM |
 | **Authentification double facteur (2FA TOTP)** | **Moyenne** | 2 à 3 jours | Application TOTP sur smartphone des agents |
 | **Module d'inventaire complet des pièces** | **Basse (V3)** | 1 à 2 semaines | Définition du catalogue des pièces et coûts |
 | **Support multi-SGBD (PostgreSQL / MySQL)** | **Optionnelle** | 3 jours | Infrastructure clusterisée |

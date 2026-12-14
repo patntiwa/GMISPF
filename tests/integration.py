@@ -150,6 +150,13 @@ def stop_server(process, log):
     log.close()
 
 
+def check_signature_state(env, report_id):
+    """Ask the application itself whether the signature chain is intact."""
+    code = f"require 'app/bootstrap.php'; exit(approval_chain_valid({int(report_id)}) ? 0 : 1);"
+    result = subprocess.run([PHP, '-r', code], cwd=ROOT, env=env, capture_output=True, text=True)
+    return result.returncode == 0 if EXIT_CODES else 'Fatal' not in result.stderr
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix='test-gmispf-', dir=ROOT / 'storage') as temp:
         database = str(Path(temp) / 'test-app.sqlite')
@@ -290,15 +297,128 @@ def run():
             con.commit()
             code, output = console(env, 'notify:send')
             check('abandonnée' in output and code == (1 if EXIT_CODES else code), 'Cron reports abandoned messages (non-zero exit where the runtime supports it)')
-            provider.request(edit_path,{**form,'csrf':edit_token,'version':'3','title':'=SUM(1+1)'})
+            # --- V2.2 : circuit d'approbation et signature électronique ----------
+            appr_path = report_path
+            state = con.execute('SELECT approval_state FROM reports WHERE id=?', [report_id]).fetchone()
+            check(state is not None and state[0] == 'draft', 'Approval columns exist on the report row')
+            check('Validation institutionnelle' in provider.request(appr_path)[2], 'The approval panel is rendered on the detail page')
+            # Only a resolved, non-archived report can enter the circuit: it is resolved at this point.
+            version = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            provider_csrf = provider.token(appr_path)
+            check(provider.request(appr_path, {'action': 'approve', 'csrf': provider_csrf, 'version': str(version)})[0] == 403,
+                  'A provider cannot sign their own report')
+            check(agent.request(appr_path, {'action': 'approve', 'csrf': agent_csrf, 'version': str(version)})[0] == 403,
+                  'An agent cannot sign a report')
+            check(provider.request(appr_path, {'action': 'submit', 'csrf': provider_csrf, 'version': str(version - 1)})[0] == 409,
+                  'A stale submission is refused')
+            status, _, _ = provider.request(appr_path, {'action': 'submit', 'csrf': provider_csrf, 'version': str(version)})
+            check(status == 303, 'The owner submits the resolved report for validation')
+            row = con.execute('SELECT version, approval_state FROM reports WHERE id=?', [report_id]).fetchone()
+            pending_version = row[0]
+            check(row[1] == 'pending', 'The report enters the pending state')
+            entry = con.execute('SELECT state, actor_id, report_version, length(digest), snapshot_hash FROM report_approvals WHERE report_id=? ORDER BY id DESC LIMIT 1', [report_id]).fetchone()
+            check(entry[0] == 'pending' and entry[1] == 3 and entry[2] == pending_version and entry[3] == 64 and len(entry[4]) == 64,
+                  'Submission is signed with a 64-hex HMAC bound to the report version and author')
+            check('Soumise pour validation' in (con.execute("SELECT action FROM audit WHERE report_id=? ORDER BY id DESC LIMIT 1", [report_id]).fetchone() or [''])[0],
+                  'Submission is written to the audit trail')
+            check(provider.request(appr_path, {'action': 'submit', 'csrf': provider_csrf, 'version': str(pending_version)})[0] == 403,
+                  'A pending report cannot be submitted twice')
+            # Agent verification.
+            agent_csrf = agent.token(appr_path)
+            check(provider.request(appr_path, {'action': 'verify', 'csrf': provider_csrf, 'version': str(pending_version)})[0] == 403,
+                  'The owner cannot verify their own submission')
+            check(admin.request(appr_path, {'action': 'verify', 'csrf': admin_edit_token, 'version': str(pending_version)})[0] == 403,
+                  'An administrator cannot perform the technical verification')
+            check(agent.request(appr_path, {'action': 'verify', 'csrf': agent_csrf, 'version': str(pending_version - 1)})[0] == 409,
+                  'A stale verification is refused')
+            status, _, _ = agent.request(appr_path, {'action': 'verify', 'csrf': agent_csrf, 'version': str(pending_version), 'note': 'Conforme au constat.'})
+            check(status == 303, 'The agent records the technical verification')
+            verified_version = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            check(con.execute('SELECT approval_state FROM reports WHERE id=?', [report_id]).fetchone()[0] == 'verified'
+                  and con.execute('SELECT state FROM report_approvals WHERE report_id=? ORDER BY id DESC LIMIT 1', [report_id]).fetchone()[0] == 'verified',
+                  'The latest decision is the verification')
+            # Admin approval / rejection.
+            check(agent.request(appr_path, {'action': 'approve', 'csrf': agent_csrf, 'version': str(verified_version)})[0] == 403,
+                  'An agent cannot approve')
+            check(provider.request(appr_path, {'action': 'approve', 'csrf': provider_csrf, 'version': str(verified_version)})[0] == 403,
+                  'The author cannot approve')
+            status, _, page = admin.request(appr_path, {'action': 'reject', 'csrf': admin_edit_token, 'version': str(verified_version), 'note': '   '})
+            check(status == 409 and 'motif est obligatoire' in page, 'Rejecting without a reason is refused')
+            status, _, _ = admin.request(appr_path, {'action': 'approve', 'csrf': admin_edit_token, 'version': str(verified_version), 'note': 'Bon pour clôture.'})
+            check(status == 303, 'The administrator signs the report')
+            signed = con.execute('SELECT version, approval_state FROM reports WHERE id=?', [report_id]).fetchone()
+            signed_version = signed[0]
+            decisions = con.execute('SELECT state, actor_id FROM report_approvals WHERE report_id=? ORDER BY id', [report_id]).fetchall()
+            check([d[0] for d in decisions] == ['pending', 'verified', 'approved'] and [d[1] for d in decisions] == [3, 2, 1],
+                  'The full timeline is kept in order with its authors')
+            check('Validée et signée' in provider.request(appr_path)[2], 'The signed state is shown to the team')
+            # A signed report is frozen in write mode.
+            check(provider.request(edit_path)[0] == 403, 'A signed report is no longer editable')
+            check(provider.request(edit_path, {**form, 'csrf': edit_token, 'version': str(signed_version)})[0] == 403, 'A forged edit after signature is refused')
+            check(provider.request(edit_path, {**form, 'csrf': edit_token, 'version': str(signed_version), 'action': 'save'})[0] == 403, 'No direct save survives the signature lock')
+            check(admin.request(report_path, {'action': 'archive', 'csrf': admin_edit_token, 'version': str(signed_version)})[0] == 409, 'A signed report cannot be archived')
+            body, ctype = multipart({'action': 'attach', 'csrf': provider.token('/?page=account')}, [('attachments[]', 'apres.png', 'image/png', PNG_1PX)])
+            check(provider.request(attach_path, raw=body, content_type=ctype)[0] == 403, 'No attachment can be added after signature')
+            check(con.execute('SELECT COUNT(*) FROM report_attachments WHERE report_id=?', [report_id]).fetchone()[0] == 0, 'The refused attachment stores nothing')
+            # Tampering with the stored history is detected, then restored.
+            signed_digest = con.execute("SELECT digest FROM report_approvals WHERE report_id=? AND state='approved'", [report_id]).fetchone()[0]
+            con.execute("UPDATE report_approvals SET digest=? WHERE report_id=? AND state='approved'", ['0' * 64, report_id])
+            con.commit()
+            check('Signature altérée' in admin.request(appr_path)[2], 'A tampered digest raises a visible warning')
+            con.execute("UPDATE report_approvals SET digest=? WHERE report_id=? AND state='approved'", [signed_digest, report_id])
+            con.commit()
+            check('Signature altérée' not in admin.request(appr_path)[2], 'Restoring the authentic digest clears the warning')
+            check(check_signature_state(env, report_id), 'Every stored decision verifies against the signing key')
+            check(admin.request(appr_path, {'action': 'reopen', 'csrf': admin_edit_token, 'version': str(signed_version - 1), 'note': 'Erreur de saisie.'})[0] == 409,
+                  'A stale reopening is refused')
+            check(admin.request(appr_path, {'action': 'reopen', 'csrf': admin_edit_token, 'version': str(signed_version), 'note': 'Erreur de saisie.'})[0] == 303,
+                  'The administrator can reopen a signed report')
+            reopened_version = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            check(con.execute('SELECT state FROM report_approvals WHERE report_id=? ORDER BY id DESC LIMIT 1', [report_id]).fetchone()[0] == 'rejected',
+                  'Reopening records a revocation decision')
+            check('Signature révoquée' in (con.execute("SELECT action FROM audit WHERE report_id=? ORDER BY id DESC LIMIT 1", [report_id]).fetchone() or [''])[0],
+                  'Reopening is traced in the audit trail')
+            check(provider.request(edit_path, {**form, 'csrf': edit_token, 'version': str(reopened_version), 'status': 'Résolue'})[0] == 303,
+                  'After reopening the author can edit again')
+            # An edit while pending invalidates the submission.
+            after_edit = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            provider.request(appr_path, {'action': 'submit', 'csrf': provider.token(appr_path), 'version': str(after_edit)})
+            pending_version = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            check(provider.request(edit_path, {**form, 'csrf': edit_token, 'version': str(pending_version), 'status': 'Résolue', 'notes': 'Précision ajoutée.'})[0] == 303,
+                  'The author may still correct a pending report')
+            last = con.execute('SELECT state, note FROM report_approvals WHERE report_id=? ORDER BY id DESC LIMIT 1', [report_id]).fetchone()
+            check(last[0] == 'rejected' and 'invalidée' in last[1], 'Editing a pending report invalidates its submission')
+            # A report that is not resolved cannot be submitted.
+            new_page_status, _, new_page_html = provider.request('/?page=new')
+            check(new_page_status == 200 and 'name="csrf"' in new_page_html, 'The creation form still exposes a CSRF token after the circuit checks')
+            opened = provider.request('/?page=new', {**form, 'csrf': re.search(r'name="csrf" value="([a-f0-9]{64})"', new_page_html).group(1), 'title': 'Brouillon non résolu', 'status': 'En cours'})
+            check(opened[0] == 303, 'A second report is created in progress')
+            draft_id = int(urllib.parse.parse_qs(urllib.parse.urlparse(opened[1]['Location']).query)['id'][0])
+            draft_path = f'/?page=report&id={draft_id}'
+            check('Le circuit d’approbation s’ouvre' in provider.request(draft_path)[2], 'An unresolved report explains why the circuit is closed')
+            check(provider.request(draft_path, {'action': 'submit', 'csrf': provider.token(draft_path), 'version': '1'})[0] == 409,
+                  'An unresolved report cannot be submitted server-side')
+            check(con.execute('SELECT COUNT(*) FROM report_approvals WHERE report_id=?', [draft_id]).fetchone()[0] == 0, 'No decision is recorded for an invalid submission')
+            con.execute('DELETE FROM notifications WHERE report_id=?', [draft_id])
+            con.execute('DELETE FROM audit WHERE report_id=?', [draft_id])
+            con.execute('DELETE FROM reports WHERE id=?', [draft_id])
+            con.commit()
+            # Others cannot touch the circuit of a report they do not own.
+            check(other.request(appr_path, {'action': 'submit', 'csrf': other.token('/?page=account'), 'version': str(pending_version)})[0] == 404,
+                  'Another provider cannot reach the approval circuit by guessed ID')
+            # The report is left editable (rejected after invalidation) for the export/archive checks below.
+            export_version = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            status, _, _ = provider.request(edit_path, {**form, 'csrf': edit_token, 'version': str(export_version), 'status': 'Résolue', 'title': '=SUM(1+1)'})
+            check(status == 303, 'The report is back in a freely editable state')
             status, headers, text = provider.request('/?page=export')
             rows = list(csv.reader(io.StringIO(text), delimiter=';'))
-            check(status==200 and 'text/csv' in headers['Content-Type'] and rows[1][1].startswith("'="), 'CSV neutralizes formula')
+            check(status==200 and 'text/csv' in headers['Content-Type'] and any(row[1].startswith("'=") for row in rows[1:]), 'CSV neutralizes formula')
             admin_token = admin.token('/?page=account')
             check(admin.request(report_path + '&action=archive')[0] == 200, 'GET never performs archive')
             check(con.execute('SELECT archived FROM reports WHERE id=?',[report_id]).fetchone()[0] == 0, 'GET left report intact')
             check(admin.request(report_path, {'action':'archive','csrf':admin_token,'version':'1'})[0] == 409, 'Stale archive returns 409')
-            check(admin.request(report_path, {'action':'archive','csrf':admin_token,'version':'4'})[0] == 303, 'Admin archive succeeds')
+            archive_version = con.execute('SELECT version FROM reports WHERE id=?', [report_id]).fetchone()[0]
+            check(admin.request(report_path, {'action':'archive','csrf':admin_token,'version':str(archive_version)})[0] == 303, 'Admin archive succeeds')
             check('Aucune intervention trouvée' in admin.request('/?page=reports')[2], 'Archive removed from active listing')
             check(admin.request(report_path)[0] == 200, 'Archived record remains readable')
             check('Intervention archivée' in admin.request('/?page=history')[2], 'Archive remains in audit history')

@@ -54,12 +54,17 @@ function save_report(array $data, array $user, ?array $report, int $version): in
             if (!can_edit($user, $report)) {
                 throw new DomainException('Accès refusé.');
             }
+            if (report_locked($report)) {
+                throw new DomainException('Cette intervention est signée et verrouillée. Un administrateur doit la rouvrir avant toute modification.');
+            }
             $id = (int) $report['id'];
             $result = query('UPDATE reports SET title=?, location=?, category=?, part=?, condition=?, priority=?, status=?, notes=?, version=version+1, updated_at=CURRENT_TIMESTAMP WHERE id=? AND version=? AND archived=0', [...$values, $id, $version]);
             if ($result->rowCount() !== 1) {
                 throw new DomainException('Cette intervention a été modifiée ou archivée. Rechargez la page avant de réessayer.');
             }
             $event = save_report_event($report, $data);
+            // Any edit after submission restarts the approval circuit.
+            approval_invalidate_on_edit($user, $report, $version + 1);
             audit((int) $user['id'], $id, $data['status'] !== $report['status'] ? 'Statut : ' . $data['status'] : 'Intervention modifiée');
         } else {
             if (!in_array($user['role'], ['admin', 'prestataire'], true)) {
@@ -98,6 +103,9 @@ function archive_report(array $user, array $report, int $version): void
 {
     if ($user['role'] !== 'admin') {
         throw new DomainException('Accès refusé.');
+    }
+    if (report_locked($report)) {
+        throw new DomainException('Cette intervention est signée et verrouillée. Rouvrez-la avant de l’archiver.');
     }
     db()->beginTransaction();
     try {

@@ -7,3 +7,5 @@
 *.log
 # Uploaded attachments never belong in Git
 /storage/attachments/
+# The local HMAC signing key must never be committed
+/storage/signing.key

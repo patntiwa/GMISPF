@@ -198,19 +198,25 @@ $reflectionReady = true;
 $legacyPdo = new PDO('sqlite:' . $legacy);
 $legacyPdo->exec('DROP TABLE users');
 $legacyPdo->exec(file_get_contents(ROOT . '/database/schema.sql'));
+// Downgrade the fresh schema back to its V2.0 shape (no migrations applied yet).
 $legacyPdo->exec('ALTER TABLE users DROP COLUMN notify');
+$legacyPdo->exec('ALTER TABLE reports DROP COLUMN approval_state');
+$legacyPdo->exec('ALTER TABLE reports DROP COLUMN approval_version');
+$legacyPdo->exec('DROP TABLE report_approvals');
 $legacyPdo = null;
 $original = env('APP_DB');
 putenv('APP_DB=' . $legacy);
-check(pending_migrations() === ['002_notifications.sql', '003_attachments.sql'], 'A V2.0 database reports the pending migrations, in order');
+check(pending_migrations() === ['002_notifications.sql', '003_attachments.sql', '004_approvals.sql'], 'A V2.0 database reports the pending migrations, in order');
 $migration = run_migrations();
-check($migration['applied'] === ['002_notifications.sql', '003_attachments.sql'] && pending_migrations() === [], 'Pending migrations are applied in order and recorded');
+check($migration['applied'] === ['002_notifications.sql', '003_attachments.sql', '004_approvals.sql'] && pending_migrations() === [], 'Pending migrations are applied in order and recorded');
 $legacyPdo = new PDO('sqlite:' . $legacy);
 $columns = array_column($legacyPdo->query('PRAGMA table_info(users)')->fetchAll(), 'name');
+$reportColumns = array_column($legacyPdo->query('PRAGMA table_info(reports)')->fetchAll(), 'name');
 $tables = array_column($legacyPdo->query("SELECT name FROM sqlite_master WHERE type='table'")->fetchAll(), 'name');
 $legacyPdo = null;
 check(in_array('notify', $columns, true) && in_array('notifications', $tables, true), 'Migration adds the opt-out column and the queue table');
 check(in_array('report_attachments', $tables, true), 'Migration adds the attachments table');
+check(in_array('report_approvals', $tables, true) && in_array('approval_state', $reportColumns, true) && in_array('approval_version', $reportColumns, true), 'Migration adds the approval table and report columns');
 check(run_migrations()['applied'] === [], 'Migrations are idempotent');
 putenv($original === false ? 'APP_DB' : 'APP_DB=' . $original);
 @unlink($legacy);
@@ -280,6 +286,84 @@ check(preg_match('/^[a-f0-9]{32}\.(jpg|png|pdf)$/', $storedName) === 1, 'Stored 
 $pathGuard = false;
 try { attachment_path(['report_id' => 1, 'stored_name' => '../../app/bootstrap.php']); } catch (RuntimeException) { $pathGuard = true; }
 check($pathGuard, 'attachment_path refuses a tampered stored name');
+
+
+// ---- V2.2 : circuit d'approbation et signatures ---------------------------
+putenv('APP_SIGNING_KEY=test-signing-key-0123456789abcdef');
+$resolved = ['title'=>'Pompe remise en service','location'=>'Forage n° 1','category'=>'Forage','part'=>'Joint','condition'=>'Moyen','priority'=>'Urgente','status'=>'Résolue','notes'=>'Essai concluant.','owner_id'=>3];
+$resolvedId = save_report($resolved, $provider, null, 0);
+$resolvedRow = query('SELECT * FROM reports WHERE id=?', [$resolvedId])->fetch();
+check(approval_state($resolvedRow) === 'draft', 'A new report starts outside the approval circuit');
+check(approval_actions($provider, $resolvedRow) === ['submit'], 'Owner may submit a resolved report');
+check(approval_actions($agent, $resolvedRow) === [], 'Agent has no action before submission');
+check(approval_actions($admin, $resolvedRow) === ['submit'], 'Admin may also submit');
+rejected(static fn() => approval_submit($agent, $resolvedRow, (int) $resolvedRow['version']), 'Agent cannot submit');
+rejected(static fn() => approval_submit($other, $resolvedRow, (int) $resolvedRow['version']), 'Another provider cannot submit');
+$submitted = approval_submit($provider, $resolvedRow, (int) $resolvedRow['version']);
+check($submitted['state'] === 'pending' && strlen($submitted['digest']) === 64, 'Submission records a pending decision with an HMAC digest');
+$resolvedRow = query('SELECT * FROM reports WHERE id=?', [$resolvedId])->fetch();
+check((int) $resolvedRow['version'] === 2 && approval_state($resolvedRow) === 'pending', 'Submission bumps the report version and state');
+check(approval_actions($agent, $resolvedRow) === ['verify'], 'Agent verifies a pending submission');
+check(approval_actions($admin, $resolvedRow) === ['reject'], 'Admin may only reject at the pending stage');
+check(approval_actions($provider, $resolvedRow) === [], 'Owner has nothing to do while pending');
+rejected(static fn() => approval_submit($provider, $resolvedRow, 2), 'A pending report cannot be submitted twice');
+rejected(static fn() => approval_decide($admin, $resolvedRow, 'verify', '', 2), 'Admin cannot verify');
+rejected(static fn() => approval_decide($provider, $resolvedRow, 'verify', '', 2), 'Provider cannot verify');
+rejected(static fn() => approval_decide($agent, $resolvedRow, 'approve', '', 2), 'Agent cannot approve');
+$checked = approval_decide($agent, $resolvedRow, 'verify', 'Conforme au constat.', 2);
+check($checked['state'] === 'verified', 'Agent verification moves the request forward');
+$resolvedRow = query('SELECT * FROM reports WHERE id=?', [$resolvedId])->fetch();
+check(approval_actions($admin, $resolvedRow) === ['approve', 'reject'], 'Admin approves or rejects a verified request');
+check(approval_actions($agent, $resolvedRow) === [], 'Agent cannot decide twice');
+rejected(static fn() => approval_decide($admin, $resolvedRow, 'reject', '   ', 3), 'Rejection requires a reason');
+rejected(static fn() => approval_decide($admin, $resolvedRow, 'approve', str_repeat('x', 501), 3), 'Decision notes are length-bounded');
+$signed = approval_decide($admin, $resolvedRow, 'approve', 'Bon pour clôture.', 3);
+check($signed['state'] === 'approved', 'Admin approval signs the report');
+$resolvedRow = query('SELECT * FROM reports WHERE id=?', [$resolvedId])->fetch();
+check(approval_state($resolvedRow) === 'approved' && approval_actions($admin, $resolvedRow) === ['reopen'], 'A signed report only offers an administrative reopening');
+check(approval_actions($provider, $resolvedRow) === [] && report_locked($resolvedRow), 'A signed report is locked for its author');
+check(approval_chain_valid($resolvedId), 'The whole signature chain verifies');
+$history = approval_history($resolvedId);
+check(count($history) === 3 && $history[0]['state'] === 'pending' && $history[2]['state'] === 'approved', 'Every decision is kept in order');
+check($history[1]['actor_id'] == $agent['id'] && $history[2]['actor_id'] == $admin['id'], 'Each decision is attributed to its author');
+check(str_contains((string) $history[1]['snapshot_hash'], $history[2]['snapshot_hash']) || $history[1]['snapshot_hash'] === $history[2]['snapshot_hash'], 'Content fingerprint stays stable through the circuit');
+query('UPDATE report_approvals SET state = ? WHERE id = ?', ['approved', $history[0]['id']]);
+check(!approval_chain_valid($resolvedId), 'Tampering with the stored history breaks signature verification');
+query('UPDATE report_approvals SET state = ? WHERE id = ?', ['pending', $history[0]['id']]);
+check(approval_chain_valid($resolvedId), 'Restoring the history restores verification');
+// Signed reports are locked: edits, attachments and archiving are refused until reopening.
+rejected(static fn() => save_report([...$resolved, 'notes'=>'Retouche après signature.'], $provider, $resolvedRow, (int) $resolvedRow['version']), 'A signed report cannot be edited');
+rejected(static fn() => archive_report($admin, $resolvedRow, (int) $resolvedRow['version']), 'A signed report cannot be archived');
+rejected(static fn() => approval_decide($admin, $resolvedRow, 'reopen', '  ', (int) $resolvedRow['version']), 'Reopening requires a reason');
+rejected(static fn() => approval_decide($agent, $resolvedRow, 'reopen', 'Motif', (int) $resolvedRow['version']), 'Only an administrator may reopen');
+$reopened = approval_decide($admin, $resolvedRow, 'reopen', 'Erreur de saisie sur la localisation, à reprendre.', (int) $resolvedRow['version']);
+$resolvedRow = query('SELECT * FROM reports WHERE id=?', [$resolvedId])->fetch();
+check($reopened['state'] === 'rejected' && approval_state($resolvedRow) === 'rejected' && !report_locked($resolvedRow), 'Reopening revokes the signature and unlocks the report');
+check(approval_actions($provider, $resolvedRow) === ['submit'], 'The author can resubmit after reopening');
+check(approval_chain_valid($resolvedId), 'The signature chain stays valid after reopening');
+save_report([...$resolved, 'notes'=>'Essai concluant, corrigé.'], $provider, $resolvedRow, (int) $resolvedRow['version']);
+$resolvedRow = query('SELECT * FROM reports WHERE id=?', [$resolvedId])->fetch();
+check(approval_state($resolvedRow) === 'rejected', 'An edit after reopening keeps the report outside the approved state');
+// A modification after approval reopens nothing: a new submission starts after a rejection only.
+$pending2Id = save_report($resolved, $provider, null, 0);
+$pending2 = query('SELECT * FROM reports WHERE id=?', [$pending2Id])->fetch();
+approval_submit($provider, $pending2, (int) $pending2['version']);
+save_report([...$resolved, 'notes'=>'Correction après soumission.'], $provider, query('SELECT * FROM reports WHERE id=?', [$pending2Id])->fetch(), 2);
+$pending2 = query('SELECT * FROM reports WHERE id=?', [$pending2Id])->fetch();
+check(approval_state($pending2) === 'rejected', 'Editing a submitted report invalidates the pending submission');
+check(approval_actions($provider, $pending2) === ['submit'], 'Owner may resubmit after an invalidation');
+check(approval_latest($pending2Id)['note'] === 'Soumission invalidée par une modification du rapport', 'Invalidation is explained in the timeline');
+// Unresolved reports never enter the circuit.
+$draftId = save_report([...$resolved, 'status'=>'En cours'], $provider, null, 0);
+$draft = query('SELECT * FROM reports WHERE id=?', [$draftId])->fetch();
+check(approval_actions($provider, $draft) === [], 'An unresolved report cannot be submitted');
+rejected(static fn() => approval_submit($provider, $draft, (int) $draft['version']), 'Submission requires the resolved status');
+$digestA = approval_digest(1, 2, 'pending', 3, str_repeat('a', 64));
+$digestB = approval_digest(1, 2, 'verified', 3, str_repeat('a', 64));
+check($digestA !== $digestB && strlen($digestA) === 64, 'Each state produces a distinct HMAC digest');
+check(approval_digest(1, 2, 'pending', 3, str_repeat('a', 64)) === $digestA, 'Digests are deterministic for identical input');
+check(!approval_signature_valid(['report_id'=>1,'report_version'=>2,'state'=>'pending','actor_id'=>3,'snapshot_hash'=>str_repeat('a',64),'digest'=>str_repeat('0',64)]), 'A forged digest is rejected');
+putenv('APP_SIGNING_KEY');
 
 foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator(ROOT)) as $file) {
     if ($file->getExtension()==='php') { token_get_all(file_get_contents($file->getPathname()),TOKEN_PARSE); }

@@ -49,6 +49,7 @@ GMISPF/
 │   ├── ui.php                    # Helpers de rendu (badges, icônes SVG locales, formats de dates)
 │   ├── notifications.php         # File d'attente e-mail et dialogue SMTP natif (V2.1)
 │   ├── attachments.php           # Validation stricte et stockage des pièces jointes (V2.1)
+│   ├── approval.php              # Circuit d'approbation hiérarchique et signature HMAC (V2.2)
 │   ├── migrations.php            # Migrations incrémentales suivies dans schema_migrations
 │   └── demo.php                  # Données fictives dynamiques pour le mode démonstration
 ├── bin/                          # Outils d'administration en ligne de commande
@@ -57,7 +58,7 @@ GMISPF/
 │   └── migrate_v1.php            # Script de migration depuis les dumps MySQL V1
 ├── database/
 │   ├── schema.sql                # Schéma relationnel SQLite (tables, index, clés étrangères)
-│   └── migrations/               # Migrations incrémentales (002 notifications, 003 pièces jointes)
+│   └── migrations/               # Migrations incrémentales (002 notifications, 003 pièces jointes, 004 approbations)
 ├── docs/
 │   ├── FONT-LICENSE.txt          # Licence de la police Inter
 │   ├── MIGRATION.md              # Procédure détaillée de migration depuis la V1
@@ -71,6 +72,7 @@ GMISPF/
 │   └── assets/                   # Ressources statiques (CSS, JS, police Inter WOFF2, Favicon)
 ├── storage/                      # Données persistantes locales (hors DocumentRoot, chmod 700)
 │   ├── app.sqlite                # Base de données SQLite opérationnelle
+│   ├── signing.key               # Clé HMAC des signatures (générée 0600, jamais dans Git)
 │   └── attachments/              # Photos et PDF téléversés (noms aléatoires, jamais dans Git)
 ├── tests/                        # Suites de tests automatisés
 │   ├── unit.php                  # Tests unitaires métier, permissions et parsing PHP
@@ -264,7 +266,11 @@ Toutes les opérations d'administration de comptes s'effectuent via l'outil en l
 | Rechercher & Filtrer | Oui | Oui | Oui (Périmètre restreint) |
 | Créer une intervention | Oui | Non | Oui |
 | Modifier une intervention | Oui (Toutes) | Non | Oui (Les siennes uniquement) |
-| Archiver une intervention | Oui | Non | Non |
+| Soumettre une intervention résolue au circuit de validation | Oui | Non | Oui (Ses interventions uniquement) |
+| Vérifier techniquement une soumission en attente | Non | Oui | Non |
+| Valider et signer une intervention vérifiée | Oui | Non | Non |
+| Rejeter ou rouvrir une intervention signée | Oui | Non | Non |
+| Archiver une intervention | Oui (hors intervention signée) | Non | Non |
 | Exporter les données (CSV) | Oui (Global) | Oui (Global) | Oui (Ses interventions) |
 | Consulter le journal d'audit | Oui (Global) | Oui (Global) | Oui (Ses interventions) |
 
@@ -335,7 +341,38 @@ Sauvegarde : ajoutez `storage/attachments/` à la sauvegarde quotidienne (les no
 
 ---
 
-## 10. Mode Démonstration (Aperçu)
+## 10. Circuit d'Approbation et Signature Électronique (V2.2)
+
+Une intervention **résolue** suit un circuit hiérarchique à trois signatures, conservé dans la table `report_approvals` (source de vérité) et reflété dans `reports.approval_state` pour les listes et filtres SQL.
+
+| Étape | État | Qui agit | Condition |
+| :--- | :--- | :--- | :--- |
+| Soumission | `pending` (« À vérifier ») | Prestataire propriétaire ou administrateur | Statut du rapport = **Résolue** |
+| Vérification technique | `verified` | Agent technique uniquement | Demande en attente |
+| Validation et signature | `approved` (« Validée et signée ») | Administrateur uniquement | Demande vérifiée |
+| Rejet | `rejected` | Administrateur | À tout moment avant signature, **motif obligatoire** |
+| Réouverture | `rejected` | Administrateur | Sur une intervention signée, **motif obligatoire** |
+
+**Règles de conception**
+- **Une seule action par rôle et par étape :** l'agent ne peut pas signer, l'administrateur ne réalise pas la vérification technique, un prestataire ne peut ni vérifier ni signer, et nul ne peut agir sur le rapport d'un autre prestataire.
+- **Signature HMAC-SHA256 :** chaque décision est scellée par un HMAC calculé sur `rapport | version | état | auteur | empreinte du contenu`. La clé provient de `APP_SIGNING_KEY` ; à défaut, une clé locale est générée une seule fois dans `storage/signing.key` (`0600`, jamais dans Git).
+- **Altération détectée :** toute modification de l'historique en base invalide la vérification et affiche un avertissement « Signature altérée » sur la fiche.
+- **Verrouillage après signature :** une intervention validée et signée n'est plus modifiable, ni par son auteur, ni par un administrateur, et ne peut être archiver tant qu'elle n'a pas été rouverte avec un motif.
+- **Invalidation sur modification :** toute édition d'une intervention en attente ou vérifiée enregistre un rejet explicite (« Soumission invalidée par une modification du rapport ») ; l'auteur doit la re-soumettre.
+- **Concurrence optimiste :** chaque décision exige la version courante du rapport ; une version périmée renvoie `409`.
+- **Traçabilité :** chaque décision est horodatée, attribuée à son auteur et inscrite dans le journal `audit`. L'empreinte HMAC tronquée (16 caractères) est affichée dans la frise chronologique de la fiche.
+
+**Exploitation**
+```bash
+php bin/console.php migrate          # crée la table report_approvals et les colonnes d'état
+# Clé de signature (recommandé en production) :
+# APP_SIGNING_KEY=<chaîne aléatoire d'au moins 32 caractères>
+```
+Sans `APP_SIGNING_KEY`, la clé est générée automatiquement dans `storage/signing.key`. **Sauvegardez cette clé** avec la base : sans elle, les signatures historiques ne peuvent plus être vérifiées.
+
+---
+
+## 11. Mode Démonstration (Aperçu)
 
 L'application inclut un mode démonstration intégré (`APP_DEMO=1`) :
 - Il permet de visualiser et d'interagir avec l'interface via 42 rapports fictifs générés à la volée.
@@ -345,7 +382,7 @@ L'application inclut un mode démonstration intégré (`APP_DEMO=1`) :
 
 ---
 
-## 11. Tests et Assurance Qualité
+## 12. Tests et Assurance Qualité
 
 Le projet dispose d'une couverture de tests automatisés sans dépendance externe lourde :
 
@@ -353,13 +390,13 @@ Le projet dispose d'une couverture de tests automatisés sans dépendance extern
 ```bash
 php tests/unit.php
 ```
-*Vérifie 131 assertions : validation des pièces jointes (path traversal, faux PNG, PDF actif, taille),  validation de formulaire, échappement HTML, règles RBAC, contrôle de concurrence 409, transactions et rollback, limitation de débit, dialogue SMTP simulé (STARTTLS, AUTH LOGIN, dot-stuffing, erreurs assainies), file de notifications et migrations.*
+*Vérifie 177 assertions : circuit d'approbation (rôles, machine à états, anti-rejeu 409, HMAC, détection d'altération, verrouillage après signature, invalidation sur modification), validation des pièces jointes (path traversal, faux PNG, PDF actif, taille),  validation de formulaire, échappement HTML, règles RBAC, contrôle de concurrence 409, transactions et rollback, limitation de débit, dialogue SMTP simulé (STARTTLS, AUTH LOGIN, dot-stuffing, erreurs assainies), file de notifications et migrations.*
 
 ### Tests d'intégration HTTP (Python)
 ```bash
 python3 tests/integration.py
 ```
-*Vérifie 135 assertions sur un serveur réel temporaire : téléversement multipart, cloisonnement des pièces jointes, refus CSRF, cycle de session, protection CSRF, en-têtes HTTP de sécurité, tentative d'injection SQL/XSS stockée, neutralisation des formules CSV, cloisonnement multi-utilisateurs, empilement transactionnel des alertes urgentes et résolues, et comportement du cron `notify:send` face à un relais injoignable.*
+*Vérifie 186 assertions sur un serveur réel temporaire : parcours d'approbation complet soumission → vérification → signature → réouverture, refus par rôle, verrouillage en écriture après signature, détection d'une signature altérée, téléversement multipart, cloisonnement des pièces jointes, refus CSRF, cycle de session, protection CSRF, en-têtes HTTP de sécurité, tentative d'injection SQL/XSS stockée, neutralisation des formules CSV, cloisonnement multi-utilisateurs, empilement transactionnel des alertes urgentes et résolues, et comportement du cron `notify:send` face à un relais injoignable.*
 
 ### Tests navigateur & accessibilité (Playwright + Axe)
 ```bash
@@ -382,27 +419,28 @@ Une fois installé, le workflow s'exécute sur chaque `push` et chaque pull requ
 
 | Tâche | Contenu |
 | :--- | :--- |
-| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (131 assertions), tests HTTP d'intégration (135 assertions). |
+| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (177 assertions), tests HTTP d'intégration (186 assertions). |
 | **`browser-tests`** | Après succès de `test` : installation de Playwright/Chromium, démarrage du serveur de démonstration et exécution des tests navigateur, responsive et accessibilité WCAG (`tests/browser.mjs`). |
 
 Les actions tierces sont épinglées par empreinte de commit (SHA) pour prévenir toute attaque par retag.
 
 ---
 
-## 12. Avertissement de Sécurité sur l'Historique Git
+## 13. Avertissement de Sécurité sur l'Historique Git
 
 > **Important :** L'ancienne version du projet stockait des identifiants et des sauvegardes SQL en clair dans ses commits initiaux (`dfa9761a...`). Bien que ces fichiers aient été supprimés de la branche active de la V2, **tout mot de passe ou compte ayant figuré dans l'ancien historique doit être immédiatement changé et révoqué**.
 
 ---
 
-## 13. Tâches Restantes et Feuille de Route (V2.1+)
+## 14. Tâches Restantes et Feuille de Route (V2.2+)
 
 Un document d'audit dédié recense exhaustivement les tâches différées, les limites actuelles et la feuille de route :
 👉 **[Consulter le document complet : docs/TACHES_RESTANTES.md](docs/TACHES_RESTANTES.md)**
 
-### Résumé des tâches différées pour la V2.1 / V3 :
-1. **Notifications en temps réel (E-mail / SMS) :** Signalement visuel présent dans l'interface, mais l'envoi externe d'e-mails ou de SMS nécessite la configuration d'un relais SMTP ou d'une passerelle locale BEAC.
-2. **Téléversement de pièces jointes / photos :** Support des photos avant/après intervention et des devis PDF avec vérification antivirus.
+### Résumé des tâches différées pour la V2.2 / V3 :
+1. **Notifications SMS / temps réel :** le relais SMTP est configuré (V2.1) ; reste un canal SMS ou push nécessitant une passerelle externe.
+2. **Analyse antivirus asynchrone des pièces jointes :** les pièces jointes sont déjà validées par type réel et signature binaire (V2.1) ; reste un moteur antivirus externe et la purge EXIF.
 3. **Authentification 2FA / TOTP & LDAP :** Extension pour l'intégration à l'annuaire d'entreprise Active Directory de la BEAC.
 4. **Gestion de stock avancée :** Suivi quantitatif et valorisation financière du matériel.
-5. **Purge définitive de l'historique Git :** Élimination définitive des anciens secrets du commit initial de 2022 via `git-filter-repo` (nécessite les droits d'administration du propriétaire sur GitHub).
+5. **Support multi-SGBD (PostgreSQL / MySQL) :** abstraction PDO pour un déploiement centralisé à Yaoundé.
+6. **Purge définitive de l'historique Git :** Élimination définitive des anciens secrets du commit initial de 2022 via `git-filter-repo` (nécessite les droits d'administration du propriétaire sur GitHub).

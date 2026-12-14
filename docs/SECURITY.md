@@ -139,3 +139,20 @@ En-têtes ajoutés aux messages : `Auto-Submitted: auto-generated` et un `Messag
 
 **Contrôle HTTP réel :** `tests/integration.py` téléverse un PNG valide, un faux PNG contenant du PHP et un PDF à JavaScript, puis vérifie les réponses 303/422/404 par rôle (propriétaire, autre prestataire, agent, invité).
 
+---
+
+## 6. Circuit d'Approbation et Signature Électronique : Surface de Risque et Contre-mesures (V2.2)
+
+| Risque | Contre-mesure appliquée |
+| :--- | :--- |
+| **Usurpation d'une décision** (un prestataire se valide lui-même, un agent signe à la place de l'administrateur) | `approval_actions()` détermine, côté serveur, la liste exacte des actions autorisées pour le rôle et l'état courant ; `approval_submit()` et `approval_decide()` refusent toute action hors liste (`Accès refusé.`, HTTP 403). Les tests HTTP couvrent chaque combinaison rôle × action. |
+| **Altération de l'historique des décisions en base** | Chaque décision porte un HMAC-SHA256 calculé sur `rapport \| version \| état \| auteur \| empreinte du contenu`. `approval_chain_valid()` recalcule toutes les signatures ; toute divergence affiche « Signature altérée » sur la fiche. |
+| **Fuite ou mauvaise gestion de la clé de signature** | La clé est lue dans `APP_SIGNING_KEY` (environnement) ou générée localement dans `storage/signing.key`, hors `DocumentRoot`, permissions `0600` et ignorée par Git. Le HMAC n'est jamais affiché en clair dans l'interface (empreinte tronquée à 16 caractères). |
+| **Rejeu d'une décision après modification du rapport** | Chaque transition exige la version courante du rapport (`UPDATE … WHERE id = ? AND version = ?`) ; une version périmée renvoie `409`. Toute édition d'un rapport en attente ou vérifié enregistre automatiquement un rejet d'invalidation. |
+| **Modification silencieuse d'une intervention signée** | `report_locked()` interdit toute édition, tout ajout ou retrait de pièce jointe et tout archivage dès que l'état est `approved`. Seule une réouverture explicite par un administrateur, avec motif obligatoire, débloque le rapport ; l'événement est journalisé dans `audit`. |
+| **Rejet sans justification / commentaire piégé** | Un motif non vide est exigé pour rejeter ou rouvrir ; le commentaire est borné à 500 caractères, normalisé (CRLF → LF) et débarrassé des caractères de contrôle. |
+| **Oracle d'existence sur le circuit d'un tiers** | Un prestataire non propriétaire reçoit `404` avant même d'atteindre la logique d'approbation (même règle de cloisonnement objet que la fiche). |
+| **XSS via les commentaires de décision** | Tous les champs (note, nom d'auteur, rôle, libellé d'état) sont échappés par `e()` dans `views/detail.php`. |
+| **Traçabilité** | Chaque décision est inscrite dans `audit` (soumission, vérification, signature, rejet, réouverture) avec son auteur et son horodatage. |
+
+**Contrôle HTTP réel :** `tests/integration.py` déroule le cycle complet (soumission prestataire → vérification agent → signature administrateur → réouverture), vérifie les refus par rôle (403), le verrouillage après signature, le refus d'un motif vide (`409`), la détection d'une signature altérée et l'invalidation sur modification.
