@@ -37,3 +37,5 @@
 .upload-drop span:last-child { font-size: .74rem; color: #63736f; }
 .upload-form input[type=file] { flex: 1 1 100%; font-size: .82rem; }
 .empty-state.compact { padding: .75rem 0; }
+.demo-hint { margin: 0 0 18px; align-items: flex-start; }
+.demo-hint code { font-size: 11px; background: #fff; padding: 1px 5px; border-radius: 3px; border: 1px solid #d8e2d2; }

@@ -86,12 +86,18 @@ Dans l'ancienne version V1 du projet, des fichiers contenant des identifiants en
    - `APP_ENV=production`
    - `APP_HTTPS=1`
    - `APP_DEMO=0`
+   - Ne jamais définir `APP_DEMO_HINT` (réservé à `bin/demo.sh`).
+
+> **Note sur `frame-ancestors` :** en production, l'en-tête CSP vaut `frame-ancestors 'none'`. Hors production, `public/index.php` autorise l'origine `https://arena.ai` afin qu'un aperçu de sandbox puisse afficher l'application ; cette exception est **impossible** dès que `APP_ENV=production`, et un test d'intégration le vérifie.
 3. **Restreindre les droits sur le système de fichiers :**
    ```bash
    chmod 755 /var/www/gmispf
    chmod 700 /var/www/gmispf/storage
    chmod 600 /var/www/gmispf/storage/app.sqlite
    chown -R www-data:www-data /var/www/gmispf/storage
+   # Pièces jointes : dossier non listable, fichiers non exécutables
+   chmod 750 /var/www/gmispf/storage/attachments
+   find /var/www/gmispf/storage/attachments -type f -exec chmod 640 {} +
    ```
 4. **Effectuer des sauvegardes régulières :**
    Utilisez la commande SQLite en ligne pour des sauvegardes cohérentes à chaud :

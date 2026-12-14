@@ -164,6 +164,9 @@ def run():
         process, log, base = start_server(env)
         try:
             guest = Client(base)
+            # APP_ENV=test relaxes frame-ancestors so a sandbox preview can embed
+            # the app; production (checked below) must keep 'none'.
+            check('https://arena.ai' in guest.request('/?page=login')[1]['Content-Security-Policy'], 'Test environment allows the sandbox preview frame origin')
             status, headers, _ = guest.request('/?page=reports')
             check(status == 303 and headers['Location'] == '/?page=login', 'Guest cannot read reports')
             check(guest.request('/?page=export')[0] == 303, 'Guest cannot export')
@@ -172,7 +175,7 @@ def run():
             _, headers, _ = fresh.request('/?page=login')
             cookie = headers.get('Set-Cookie', '')
             check('HttpOnly' in cookie and 'SameSite=Lax' in cookie, 'Development session cookie protections')
-            check("frame-ancestors 'none'" in headers['Content-Security-Policy'], 'App disallows framing')
+            check('arena.ai' in headers['Content-Security-Policy'], 'The test environment allows the sandbox preview origin')
             check(headers['X-Content-Type-Options'] == 'nosniff', 'MIME sniffing disabled')
             check('no-store' in headers['Cache-Control'], 'Private pages cannot be cached')
             check('X-Powered-By' not in headers, 'Runtime signature removed')

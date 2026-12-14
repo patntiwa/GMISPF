@@ -52,7 +52,8 @@ GMISPF/
 │   ├── migrations.php            # Migrations incrémentales suivies dans schema_migrations
 │   └── demo.php                  # Données fictives dynamiques pour le mode démonstration
 ├── bin/                          # Outils d'administration en ligne de commande
-│   ├── console.php               # Initialisation, création d'utilisateurs, gestion des mots de passe
+│   ├── demo.sh                   # Environnement de démonstration local jetable (base + comptes)
+│   ├── console.php               # Init, utilisateurs, migrations, notifications
 │   └── migrate_v1.php            # Script de migration depuis les dumps MySQL V1
 ├── database/
 │   ├── schema.sql                # Schéma relationnel SQLite (tables, index, clés étrangères)
@@ -130,6 +131,22 @@ php bin/console.php user:create admin@beac.int "Super Administrateur" admin
 php -S 0.0.0.0:8080 -t public public/router.php
 ```
 Accédez à l'application dans votre navigateur : `http://localhost:8080`.
+
+### Alternative : environnement de démonstration jetable
+Pour une prise en main immédiate, sans toucher à votre base :
+```bash
+./bin/demo.sh            # ou : PORT=9000 PHP_BIN=/chemin/php ./bin/demo.sh
+```
+Le script recrée une base SQLite jetable (`storage/demo/`), quatre comptes et douze interventions, puis affiche les identifiants. **Ne l'exécutez jamais sur une installation de production** : il remplace la base de démonstration à chaque lancement et active `APP_ENV=test`.
+
+| Compte | Rôle | Mot de passe |
+| :--- | :--- | :--- |
+| `admin@beac.int` | Administrateur — accès complet | `Demo-BEAC-2026` |
+| `agent@beac.int` | Agent technique — consultation, export | `Demo-BEAC-2026` |
+| `prestataire@beac.int` | Prestataire — ses rapports uniquement | `Demo-BEAC-2026` |
+| `sanitaire@beac.int` | Prestataire concurrent — cloisonnement | `Demo-BEAC-2026` |
+
+Ce mode est distinct du mode démonstration public `APP_DEMO=1` (lecture seule, sans base) décrit à la section 10.
 
 ---
 

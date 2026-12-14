@@ -2,7 +2,10 @@
 declare(strict_types=1);
 require __DIR__ . '/../app/bootstrap.php';
 
-header("Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'");
+// Production forbids framing outright. A local test server may be embedded in
+// the sandbox preview; this exception can never apply with APP_ENV=production.
+$framePolicy = env('APP_ENV', 'production') === 'production' ? "'none'" : 'https://arena.ai https://*.arena.ai';
+header("Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors $framePolicy; object-src 'none'");
 header_remove('X-Powered-By');
 header('Content-Type: text/html; charset=UTF-8');
 header('X-Content-Type-Options: nosniff');
@@ -34,7 +37,7 @@ if (!$user && !$demo && $page !== 'login') {
 }
 if ($demoEnabled) {
     // Only the fictional demo can be embedded by the Arena preview. Authenticated pages cannot.
-    header("Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors https://arena.ai https://*.arena.ai; object-src 'none'");
+    header("Content-Security-Policy: default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors $framePolicy; object-src 'none'");
 }
 if ($demo) {
     $user = ['id' => 0, 'name' => 'Alex Morgan', 'email' => '', 'role' => 'demo'];
