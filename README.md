@@ -56,7 +56,9 @@ GMISPF/
 ├── docs/
 │   ├── FONT-LICENSE.txt          # Licence de la police Inter
 │   ├── MIGRATION.md              # Procédure détaillée de migration depuis la V1
-│   └── SECURITY.md               # Architecture de sécurité et modèle de menaces
+│   ├── SECURITY.md               # Architecture de sécurité et modèle de menaces
+│   ├── TACHES_RESTANTES.md       # Tâches différées, limites et feuille de route
+│   └── screenshots/              # Captures de référence (desktop 1440px, mobile 390px)
 ├── public/                       # Seul répertoire exposé au serveur Web (DocumentRoot)
 │   ├── index.php                 # Contrôleur frontal unique
 │   ├── router.php                # Routeur pour le serveur de développement local
@@ -75,10 +77,11 @@ GMISPF/
     ├── form.php                  # Formulaire de création / édition avec validation
     ├── detail.php                # Fiche détaillée avec historique d'audit
     ├── login.php                 # Page d'authentification sécurisée
-    ├── installations.php         # Vue synthétique par type d'équipement
-    ├── history.php               # Journal d'activité global
-    ├── account.php               # Gestion du profil et déconnexion sécurisée
-    └── help.php                  # Guide d'utilisation intégré
+    ├── secondary.php             # Pages installations, historique, compte et aide
+    ├── activity.php              # Fil d'activité réutilisable (complet ou compact)
+    ├── table.php                 # Tableau des interventions réutilisable
+    ├── input.php / select.php    # Champs de formulaire avec gestion d'erreurs
+    └── error.php                 # Page d'erreur minimaliste (sans dépendance applicative)
 ```
 
 ---
@@ -266,9 +269,22 @@ python3 tests/integration.py
 
 ### Tests navigateur & accessibilité (Playwright + Axe)
 ```bash
-npm run test:ui
+npm ci
+npx playwright install chromium --with-deps
+APP_ENV=test APP_DEMO=1 APP_HTTPS=0 php -S 127.0.0.1:8080 -t public public/router.php &
+BASE_URL=http://127.0.0.1:8080 npm run test:ui
 ```
-*Vérifie l'absence totale de violation WCAG 2.1 AA (Axe Core), l'absence de débordement horizontal sur 390px (mobile) et 1440px (desktop), et l'interaction avec les filtres, le menu et l'export.*
+*Vérifie l'absence totale de violation WCAG 2.1 AA (Axe Core), l'absence de débordement horizontal sur 390px (mobile) et 1440px (desktop), et l'interaction avec les filtres, le menu et l'export. Ce test s'exécute uniquement contre le serveur de démonstration en lecture seule.*
+
+### Intégration continue (GitHub Actions)
+Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) s'exécute sur chaque `push` et chaque pull request et comporte deux tâches :
+
+| Tâche | Contenu |
+| :--- | :--- |
+| **`test`** | Lint syntaxique de tous les fichiers PHP (`php -l`), garde-fou d'isolation du `DocumentRoot` (`public/` ne doit contenir que `index.php` et `router.php`, ni base, ni `.env`, ni archive), tests unitaires (69 assertions), tests HTTP d'intégration (101 assertions). |
+| **`browser-tests`** | Après succès de `test` : installation de Playwright/Chromium, démarrage du serveur de démonstration et exécution des tests navigateur, responsive et accessibilité WCAG (`tests/browser.mjs`). |
+
+Les actions tierces sont épinglées par empreinte de commit (SHA) pour prévenir toute attaque par retag.
 
 ---
 

@@ -15,7 +15,8 @@ Pour rappel, la refonte V2 a intégralement livré :
 - **Expérience utilisateur (UX/UI) :** Tableau de bord réactif (desktop et mobile 390px-1440px+), graphiques synthétiques natifs, recherche avec raccourci `/`, filtres dynamiques, conformité **WCAG 2.1 AA** (0 violation Axe Core).
 - **Mode Démonstration :** Environnement d'aperçu dynamique de 42 rapports fictifs en lecture seule, totalement découplé de la base de données.
 - **Outils d'exploitation :** Console d'administration CLI (`bin/console.php`), outil de migration depuis les anciens dumps MySQL (`bin/migrate_v1.php`).
-- **Suites de tests automatisés :** 69 tests unitaires PHP, 101 tests d'intégration HTTP (Python) et tests navigateur Playwright.
+- **Suites de tests automatisés :** 69 assertions unitaires PHP, 101 assertions d'intégration HTTP (Python) et tests navigateur Playwright (responsive 390px/1440px + WCAG 2.1 AA).
+- **Intégration continue :** Workflow GitHub Actions `.github/workflows/ci.yml` exécuté à chaque `push` et pull request : lint PHP, garde-fou d'isolation du `DocumentRoot`, tests unitaires, tests HTTP, puis tests navigateur et accessibilité (actions tierces épinglées par SHA).
 
 ---
 
@@ -109,3 +110,4 @@ Avant d'ouvrir l'application GMISPF V2 aux utilisateurs réels de la BEAC, assur
   0 2 * * * sqlite3 /var/www/gmispf/storage/app.sqlite ".backup '/var/backups/gmispf/gmispf_\$(date +\%F).sqlite'"
   ```
 - [ ] **6. Production désactivée de la démo :** Définir `APP_ENV=production`, `APP_DEMO=0` et `APP_HTTPS=1`.
+- [ ] **7. CI obligatoire :** exiger que le workflow `CI` (`.github/workflows/ci.yml`) soit vert, et activer la protection de branche sur `main` pour bloquer tout merge en cas d'échec.
