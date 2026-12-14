@@ -40,7 +40,7 @@ Le projet est conçu pour être **ultra-léger, sans dépendance externe en prod
 
 ```
 GMISPF/
-├── .github/workflows/ci.yml       # Intégration continue (Lint, Tests unitaires, Tests HTTP)
+├── ci/ci.yml                     # Workflow CI prêt à installer dans .github/workflows/ (lint, tests unitaires, HTTP, navigateur)
 ├── .env.example                  # Modèle de variables d'environnement
 ├── app/                          # Logique métier & cœur applicatif (hors DocumentRoot)
 │   ├── bootstrap.php             # Initialisation PDO, session, CSRF, utilitaires de sécurité
@@ -277,7 +277,14 @@ BASE_URL=http://127.0.0.1:8080 npm run test:ui
 *Vérifie l'absence totale de violation WCAG 2.1 AA (Axe Core), l'absence de débordement horizontal sur 390px (mobile) et 1440px (desktop), et l'interaction avec les filtres, le menu et l'export. Ce test s'exécute uniquement contre le serveur de démonstration en lecture seule.*
 
 ### Intégration continue (GitHub Actions)
-Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) s'exécute sur chaque `push` et chaque pull request et comporte deux tâches :
+> ⚠️ **Installation en une étape par le propriétaire du dépôt.** Le workflow est prêt dans le dossier `ci/` du dépôt ; il n'a pas encore été publié dans `.github/workflows/`, car un jeton GitHub sans permission `workflows` ne peut pas créer ce fichier. Pour l'activer :
+> ```bash
+> mkdir -p .github/workflows && cp ci/ci.yml .github/workflows/ci.yml
+> git add .github/workflows/ci.yml && git commit -m "ci: enable GitHub Actions" && git push
+> ```
+> Puis, dans **Settings → Branches**, exiger que la vérification `CI` soit verte avant tout merge sur `main`.
+
+Une fois installé, le workflow s'exécute sur chaque `push` et chaque pull request et comporte deux tâches :
 
 | Tâche | Contenu |
 | :--- | :--- |

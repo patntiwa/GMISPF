@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: PHP Tests & Security Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60 # 2.40.0
+        with:
+          php-version: "8.3"
+          extensions: pdo, pdo_sqlite, mbstring, json, session, filter
+          coverage: none
+
+      - name: Lint PHP syntax (one file per invocation)
+        run: |
+          set -euo pipefail
+          failed=0
+          while IFS= read -r -d '' file; do
+            php -l "$file" > /dev/null || failed=1
+          done < <(find . -name "*.php" -not -path "./vendor/*" -print0)
+          exit "$failed"
+
+      - name: Guard DocumentRoot isolation
+        run: |
+          set -euo pipefail
+          # Only the front controller and the dev router may live under public/.
+          unexpected=$(find public -maxdepth 1 -name "*.php" \
+            ! -name "index.php" ! -name "router.php" -print)
+          if [ -n "$unexpected" ]; then
+            echo "::error::Unexpected PHP file(s) in the web root: $unexpected"
+            exit 1
+          fi
+          # No database, dotfile or backup artefact may be committed under public/.
+          leaked=$(find public \( -name "*.sqlite*" -o -name "*.sql" -o -name ".env*" -o -name "*.zip" \) -print)
+          if [ -n "$leaked" ]; then
+            echo "::error::Sensitive file(s) in the web root: $leaked"
+            exit 1
+          fi
+
+      - name: Run unit tests (69 assertions)
+        run: php tests/unit.php
+
+      - name: Run HTTP integration tests (101 assertions)
+        run: python3 tests/integration.py
+
+  browser-tests:
+    name: Browser & WCAG Accessibility Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@4424c9aab975b57bd706ee5a39c6b4334d6e4f60 # 2.40.0
+        with:
+          php-version: "8.3"
+          extensions: pdo, pdo_sqlite, mbstring, json, session, filter
+          coverage: none
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install browser test dependencies
+        run: |
+          npm ci
+          npx playwright install chromium --with-deps
+
+      - name: Start read-only demo server
+        run: |
+          set -euo pipefail
+          APP_ENV=test APP_DEMO=1 APP_HTTPS=0 \
+            php -S 127.0.0.1:8080 -t public public/router.php > /tmp/demo.log 2>&1 &
+          for _ in $(seq 1 100); do
+            if curl -fsS http://127.0.0.1:8080/ > /dev/null; then exit 0; fi
+            sleep 0.2
+          done
+          echo "::error::Demo server did not start"; cat /tmp/demo.log; exit 1
+
+      - name: Run browser, responsive and accessibility tests
+        run: BASE_URL=http://127.0.0.1:8080 npm run test:ui
